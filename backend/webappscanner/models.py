@@ -1,11 +1,11 @@
-# backend/webappscanner/models.py
-
 from django.db import models
+from django.utils import timezone
+
 
 class WebAppScanResult(models.Model):
     """
-    Each row represents a single alert detected by a scan run (or a placeholder row if a run had zero alerts).
-    scan_id groups multiple alert rows together for the same run.
+    Each row represents a single alert detected by a web app scan.
+    Multiple rows share the same scan_id.
     """
     scan_id = models.CharField(max_length=200, db_index=True)
     target = models.URLField()
@@ -21,13 +21,14 @@ class WebAppScanResult(models.Model):
     reference = models.TextField(null=True, blank=True)
     evidence = models.TextField(null=True, blank=True)
     suggestion = models.TextField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
         indexes = [
             models.Index(fields=["scan_id"]),
             models.Index(fields=["-created_at"]),
         ]
+        ordering = ["-created_at"]
 
     def __str__(self):
-        return f"{self.scan_id} - {self.alert or 'No alert'}"
+        return f"{self.target} ({self.scan_id}) - {self.alert or 'No Alert'}"

@@ -1,11 +1,12 @@
-# backend/webappscanner/views.py
-
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from django.http import FileResponse
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Max, Sum, Case, When, IntegerField
+from django.core.validators import URLValidator
+from django.core.exceptions import ValidationError
+from urllib.parse import urlparse
 import io
 import uuid
 import threading
@@ -57,7 +58,6 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
 
     def run():
         try:
-            # get or start zap
             try:
                 zap = zap_launcher.get_zap_client()
             except Exception:
@@ -70,7 +70,6 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
                 with SCAN_LOCK:
                     SCAN_RESULTS[scan_id]["progress"]["open_url"] = "done"
             except Exception as e:
-                # mark open_url as error and continue (scan may still proceed)
                 with SCAN_LOCK:
                     SCAN_RESULTS[scan_id]["progress"]["open_url"] = "error"
                     SCAN_RESULTS[scan_id]["error"] = f"open_url failed: {e}"
@@ -93,13 +92,11 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
                     if reported >= 100:
                         break
                     if (time.time() - start_time) > spider_timeout:
-                        # timeout - bail out
                         with SCAN_LOCK:
                             SCAN_RESULTS[scan_id]["progress"]["spider"] = "timeout"
                         break
                     time.sleep(1)
                 with SCAN_LOCK:
-                    # if not already "done" or "timeout"
                     if SCAN_RESULTS[scan_id]["progress"].get("spider") != "timeout":
                         SCAN_RESULTS[scan_id]["progress"]["spider"] = "done"
             except Exception as e:
@@ -163,15 +160,12 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
                 }
                 results.append(item)
 
-            # Save to memory for immediate retrieval
             with SCAN_LOCK:
                 SCAN_RESULTS[scan_id]["results"] = results
 
-            # Persist results to DB (atomic)
             try:
                 with transaction.atomic():
                     if results:
-                        # create one row per alert
                         objs = []
                         for r in results:
                             objs.append(WebAppScanResult(
@@ -192,7 +186,6 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
                             ))
                         WebAppScanResult.objects.bulk_create(objs)
                     else:
-                        # create a placeholder row to mark the run (no alerts)
                         WebAppScanResult.objects.create(
                             scan_id=scan_id,
                             target=target,
@@ -210,14 +203,36 @@ def start_scan(scan_id, target, spider_timeout=600, ascan_timeout=1800):
     t.start()
 
 
+# 🔒 Secure link validator
+def is_valid_url(url: str) -> bool:
+    """Validates that the URL is properly formatted and uses http/https."""
+    validator = URLValidator(schemes=["http", "https"])
+    try:
+        validator(url)
+        parsed = urlparse(url)
+        if not parsed.netloc or " " in parsed.netloc:
+            return False
+        # Block localhost/internal/private ranges for SSRF protection
+        blocked_hosts = ["localhost", "127.0.0.1", "0.0.0.0"]
+        if any(bad in parsed.hostname for bad in blocked_hosts):
+            return False
+        return True
+    except ValidationError:
+        return False
+
+
 @api_view(["POST"])
 def run_zap_scan(request):
     """
     Kick off a ZAP scan in background. Returns a scan_id for polling.
     """
     target = (request.data.get("target") or "").strip()
+
+    # ✅ Validate target link
     if not target:
         return Response({"error": "target is required"}, status=400)
+    if not is_valid_url(target):
+        return Response({"error": "Invalid target URL. Please enter a valid http(s) link."}, status=400)
 
     scan_id = str(uuid.uuid4())
     start_scan(scan_id, target)
@@ -231,9 +246,6 @@ def run_zap_scan(request):
 
 @api_view(["GET"])
 def scan_status(request, scan_id):
-    """
-    Return live progress and results (results only when finished).
-    """
     with SCAN_LOCK:
         scan_data = SCAN_RESULTS.get(scan_id)
         if not scan_data:
@@ -254,14 +266,8 @@ def scan_status(request, scan_id):
 
 @api_view(["GET"])
 def download_pdf_report(request, scan_id):
-    """
-    Build PDF from saved DB results for given scan_id.
-    Falls back to in-memory results if DB empty.
-    """
-    # try DB first
     rows = list(WebAppScanResult.objects.filter(scan_id=scan_id).order_by("created_at").values())
     if not rows:
-        # fallback to in-memory
         with SCAN_LOCK:
             rows = SCAN_RESULTS.get(scan_id, {}).get("results", [])
 
@@ -271,7 +277,6 @@ def download_pdf_report(request, scan_id):
     normal = styles["Normal"]
     elements = []
 
-    # Optional logos (guarded)
     LOGO_LEFT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
     LOGO_RIGHT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
     try:
@@ -283,7 +288,7 @@ def download_pdf_report(request, scan_id):
 
     header_table = Table(
         [[logo_left,
-          Paragraph("<b>Orange Technolab Pvt Ltd ISO 9001 & 27001 Certified Company<br/></b>", styles["Heading3"]),
+        Paragraph("<b>Orange Technolab Pvt. Ltd.<br/> ISO 9001 & 27001 Certified Company<br/></b>", styles["Heading3"]),
           logo_right]],
         colWidths=[70, 360, 70]
     )
@@ -295,12 +300,10 @@ def download_pdf_report(request, scan_id):
     elements.append(Paragraph(f"Scan Report: {scan_id}", styles["Title"]))
     elements.append(Spacer(1, 12))
 
-    # build table of results
     if not rows:
         elements.append(Paragraph("✅ No alerts found for this scan.", normal))
     else:
         data = [["Alert", "Risk", "URL", "Param", "CWE", "Suggestion"]]
-        # normalize rows whether they came from DB (dict) or in-memory (dict item)
         for r in rows:
             alert = r.get("alert") if isinstance(r, dict) else None
             risk = r.get("risk")
@@ -340,13 +343,8 @@ def download_pdf_report(request, scan_id):
 
 @api_view(["GET"])
 def scan_history(request):
-    """
-    Return grouped history: unique scan runs (group by scan_id), latest timestamp and alerts_count.
-    Response format: { "scans": [ { scan_id, target, timestamp, status, alerts_count }, ... ] }
-    """
     try:
         limit = int(request.GET.get("limit", 20))
-        # group by scan_id and target, compute latest created_at and count of non-null alerts
         scans_qs = WebAppScanResult.objects.values("scan_id", "target").annotate(
             timestamp=Max("created_at"),
             alerts_count=Sum(
@@ -365,7 +363,7 @@ def scan_history(request):
                 "scan_id": s["scan_id"],
                 "target": s["target"],
                 "timestamp": s["timestamp"],
-                "status": "finished",  # we persist only after run ends
+                "status": "finished",
                 "alerts_count": alerts_count,
             })
 

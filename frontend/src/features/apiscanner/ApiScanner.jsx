@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import "../../styles/apiscanner.css";
+import "/Users/darshitayar/Desktop/VaptManagement /frontend/src/styles/apiscanner.css";
 import { useScan } from "../../context/ScanContext";
 import GameModal from "../../components/Game/GameModal";
 
@@ -14,6 +14,12 @@ export default function ApiScanner() {
   const [results, setResults] = useState([]);
   const [message, setMessage] = useState("");
   const [showGame, setShowGame] = useState(false);
+  const [pastScans, setPastScans] = useState([]);
+  const [visibleCount, setVisibleCount] = useState(5);
+
+  useEffect(() => {
+    fetchPastScans();
+  }, []);
 
   useEffect(() => {
     if (loading) {
@@ -35,17 +41,18 @@ export default function ApiScanner() {
               const rr = await fetch(`${API_BASE}/results/${scanId}/`);
               const rd = await rr.json();
               setResults(rd.results || []);
-              setMessage(`Scan finished: ${rd.results.length} alerts`);
+              setMessage(`✅ Scan finished: ${rd.results.length} alerts`);
               setLoading(false);
               setScanRunning(false);
               clearInterval(poll);
+              fetchPastScans();
             } else if (d.status === "error") {
-              setMessage(`Scan error: ${d.error || "unknown"}`);
+              setMessage(`❌ Scan error: ${d.error || "unknown"}`);
               setLoading(false);
               setScanRunning(false);
               clearInterval(poll);
             } else {
-              setMessage("Scan running...");
+              setMessage("🔍 Scan running...");
             }
           } else {
             setMessage(d.error || "Failed to get status");
@@ -71,7 +78,7 @@ export default function ApiScanner() {
       return;
     }
     setLoading(true);
-    setMessage("⚠️ Don't switch tabs or let the screen turn off during scan.");
+    setMessage("⚠️ Don’t switch tabs during the scan.");
     setResults([]);
     setProgress([]);
     setScanRunning(true);
@@ -91,43 +98,65 @@ export default function ApiScanner() {
       }
       localSetScanId(d.scan_id);
       setScanId && setScanId(d.scan_id);
-    } catch (err) {
+    } catch {
       setMessage("Network error starting scan");
       setLoading(false);
       setScanRunning(false);
     }
   };
 
-  const downloadPdf = () => {
-    if (!scanId) return;
-    window.open(`${API_BASE}/download-pdf/${scanId}/`, "_blank");
+  const downloadPdf = (id) => {
+    if (!id) return;
+    window.open(`${API_BASE}/download-pdf/${id}/`, "_blank");
   };
 
   const getPercent = () => {
     if (!progress || progress.length === 0) return 0;
-    const active = progress.find(p => p.stage === "active_scan");
-    const spider = progress.find(p => p.stage === "spider");
-    const pick = active || spider || progress[progress.length-1];
-    const val = (pick && pick.status) ? pick.status : "0%";
-    return val === "done" ? 100 : parseInt(String(val).replace("%","")) || 0;
+    const active = progress.find((p) => p.stage === "active_scan");
+    const spider = progress.find((p) => p.stage === "spider");
+    const pick = active || spider || progress[progress.length - 1];
+    const val = pick && pick.status ? pick.status : "0%";
+    return val === "done" ? 100 : parseInt(String(val).replace("%", "")) || 0;
   };
+
+  const fetchPastScans = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/past-scans/`);
+      const data = await res.json();
+      if (res.ok) setPastScans(data || []);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  const expandScans = () => setVisibleCount((prev) => prev + 5);
 
   return (
     <div className="apiscanner-container">
-      <h1>API Scanner</h1>
+      <h2 className="title-nameee">API Scanner</h2>
+
       <form onSubmit={startScan} className="apiscanner-form">
-        <label>API Base URL</label>
-        <input value={targetUrl} onChange={(e) => setTargetUrl(e.target.value)} placeholder="https://api.example.com" />
+        <label>Base URL:</label>
+        <input
+          value={targetUrl}
+          onChange={(e) => setTargetUrl(e.target.value)}
+          placeholder="https://api.example.com"
+        />
         <div className="buttons">
-          <button type="submit" disabled={loading}>{loading ? "Scanning..." : "Start Scan"}</button>
-          <button type="button" onClick={downloadPdf} disabled={!results.length}>Download PDF</button>
+          <button type="submit" disabled={loading}>
+            {loading ? "Scanning..." : "Start Scan"}
+          </button>
         </div>
       </form>
 
-      {message && <div className={message.toLowerCase().includes("error") ? "error" : "info"}>{message}</div>}
+      {message && (
+        <div className={message.toLowerCase().includes("error") ? "error" : "info"}>
+          {message}
+        </div>
+      )}
 
       <div className="progress-area">
-        <label>Overall progress</label>
+        <label>Overall Progress</label>
         <div className="progress-line">
           <div className="progress-line-fill" style={{ width: `${getPercent()}%` }} />
         </div>
@@ -136,45 +165,54 @@ export default function ApiScanner() {
 
       <div className="progress-details">
         {progress.map((p, i) => (
-          <div className="progress-row" key={i}>
+          <div key={i}>
             <strong>{p.stage}</strong> — <span>{p.status}</span>
           </div>
         ))}
       </div>
 
-      <div className="results-wrapper">
-        {results.length > 0 && (
-          <>
-            <h2>Vulnerabilities</h2>
-            <table className="results-table">
-              <thead>
-                <tr>
-                  <th>Date</th>
-                  <th>Vulnerability</th>
-                  <th>CVE</th>
-                  <th>Priority</th>
-                  <th>Path/URL</th>
-                  <th>Suggestion</th>
-                </tr>
-              </thead>
-              <tbody>
-                {results.map((r, idx) => (
-                  <tr key={idx}>
-                    <td>{new Date().toLocaleString()}</td>
-                    <td>{r.alert}</td>
-                    <td>{r.cve || "-"}</td>
-                    <td className={`priority ${r.priority}`}>{r.priority}</td>
-                    <td className="wrap">{r.url}</td>
-                    <td className="wrap">{r.suggestion}</td>
+      <div className="past-scans-container">
+        <h2 className="history-title">Scan History</h2>
+
+        <div className="table-wrapper">
+          <table className="past-scans-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Target</th>
+                <th>Status</th>
+                <th>Completed</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pastScans.slice(0, visibleCount).map((scan, idx) => {
+                const dt = new Date(scan.created_at);
+                return (
+                  <tr key={scan.id}>
+                    <td>{idx + 1}</td>
+                     <td className="url-cell">{scan.target}</td>
+                    <td className="status-cell">{scan.status}</td>
+                    <td>{dt.toLocaleDateString()} {dt.toLocaleTimeString()}</td>
+                    <td>
+                      <button className="download-btn" onClick={() => downloadPdf(scan.id)}>
+                        View PDF
+                      </button>
+                    </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {pastScans.length > visibleCount && (
+          <button className="expand-btnn" onClick={expandScans}>
+            Load More
+          </button>
         )}
       </div>
 
-      {/* Game modal */}
       <GameModal open={showGame} onClose={() => setShowGame(false)} />
     </div>
   );

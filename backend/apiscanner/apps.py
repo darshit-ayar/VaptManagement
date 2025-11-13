@@ -1,3 +1,4 @@
+# apiscanner/apps.py
 from django.apps import AppConfig
 
 class ApiscannerConfig(AppConfig):

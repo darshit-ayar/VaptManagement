@@ -1,7 +1,16 @@
 from rest_framework import serializers
-from .models import NetworkScan
+from .models import DomainScan, HostResult
 
-class NetworkScanSerializer(serializers.ModelSerializer):
+
+class HostResultSerializer(serializers.ModelSerializer):
     class Meta:
-        model = NetworkScan
-        fields = ["id", "ip", "ports", "results", "status", "created_at"]  # include id
+        model = HostResult
+        fields = "__all__"
+
+
+class DomainScanSerializer(serializers.ModelSerializer):
+    host_results = HostResultSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = DomainScan
+        fields = "__all__"

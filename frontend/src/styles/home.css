@@ -21,7 +21,7 @@
     color: #00f7ff;
     text-shadow: 0 0 10px #00f7ff;
 }
-
+    
 .dashboard-subtitle {
     font-size: clamp(1rem, 2vw, 1.5rem);
     color: #cccccc;
@@ -97,7 +97,7 @@
     background: rgba(0, 255, 255, 0.1);
 }
 
-.tile:first-child {
+.tile:fi rst-child {
     margin-left: 0;
 }
 
@@ -151,7 +151,7 @@
     border-top: 1px solid rgba(255, 255, 255, 0.1);
     padding-top: 2rem;
 }
-
+ 
 .author-name {
     color: #00f7ff;
     font-weight: bold;

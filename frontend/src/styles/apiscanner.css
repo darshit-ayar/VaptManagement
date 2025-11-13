@@ -1,3 +1,4 @@
+
 .apiscanner-container {
     max-width: 900px;
     margin: 40px auto;
@@ -9,11 +10,6 @@
     font-family: "Inter", sans-serif;
 }
 
-.apiscanner-form label {
-    display: block;
-    margin-bottom: 6px;
-    font-weight: 600;
-}
 
 .apiscanner-form input {
     width: 100%;
@@ -37,6 +33,7 @@
     background: #38bdf8;
     color: #04202a;
     font-weight: 600;
+    cursor: pointer;
 }
 
 .info {
@@ -63,6 +60,9 @@
     border-radius: 12px;
     overflow: hidden;
 }
+
+
+
 
 .progress-line-fill {
     height: 100%;
@@ -130,4 +130,114 @@
 .priority.low {
     color: #9ae6b4;
     font-weight: 700;
+}
+
+.past-scans-container {
+    margin: 40px;
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.table-wrapper {
+    max-height: 300px;
+    margin:1cm;
+    margin-bottom: 0.5cm;
+    overflow-y: auto;
+    border-radius: 10px;
+    border: 1px solid #ccc;
+    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.05);
+}
+
+.past-scans-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.past-scans-table th,
+.past-scans-table td {
+    padding: 12px 10px;
+    text-align: left;
+}
+
+.past-scans-table th {
+    background-color: #0d1b2a;
+    color: #fff;
+    position: sticky;
+    top: 0;
+}
+
+.past-scans-table tr:nth-child(even) {
+    background-color: #0f172a;
+}
+
+.past-scans-table tr:hover {
+    background-color: #0f172a;
+}
+
+.download-btn {
+    background: #38BDF8;
+    border: none;
+    padding: 6px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    color: black;
+    font-weight: bolder;
+    transition: transform .2s, box-shadow .2s;
+}
+
+.download-btn:hover {
+    transform: scale(1.05);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+}
+
+.expand-btnn {
+        margin-top: 30px;
+        margin-left: 9.3cm;
+        margin-bottom: 1.5cm;
+        background: #38BDF8;
+        color: #000000;
+        padding: 6px 16px;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        font-weight: bolder;
+}
+
+
+
+.expand-btnn:hover {
+    background-color: rgb(73, 73, 233);
+}
+
+.table-wrapper::-webkit-scrollbar {
+    width: 8px;
+}
+
+.table-wrapper::-webkit-scrollbar-track {
+    background: #f1f1f1;
+    border-radius: 4px;
+}
+
+.table-wrapper::-webkit-scrollbar-thumb {
+    background: #888;
+    border-radius: 4px;
+}
+
+.table-wrapper::-webkit-scrollbar-thumb:hover {
+    background: #555;
+}
+
+.title-name {
+    color: white;
+    font-size: xxx-large;
+    margin-left: -13.9cm;
+}
+
+.url {
+    margin-left: -21.2cm;
+}
+
+
+.history-title {
+    margin-left: 8.7cm;
+    padding-top: 1.5cm;
 }

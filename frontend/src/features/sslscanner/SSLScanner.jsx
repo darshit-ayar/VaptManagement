@@ -9,6 +9,12 @@ const SSLScanner = () => {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [showGame, setShowGame] = useState(false);
+  const [history, setHistory] = useState([]);
+  const [visibleCount, setVisibleCount] = useState(5);
+
+  useEffect(() => {
+    fetchHistory();
+  }, []);
 
   useEffect(() => {
     if (loading) {
@@ -17,6 +23,17 @@ const SSLScanner = () => {
     }
   }, [loading]);
 
+  const fetchHistory = async () => {
+    try {
+      const res = await axios.get("http://127.0.0.1:8000/api/sslscanner/history/");
+      // Expecting an array of past scans from backend
+      setHistory(Array.isArray(res.data) ? res.data : []);
+    } catch (err) {
+      console.error("Error fetching SSL history:", err);
+      // Keep history as-is on error
+    }
+  };
+
   const handleScan = async () => {
     if (!domain) return alert("Enter a domain (example.com)");
     setLoading(true);
@@ -24,36 +41,83 @@ const SSLScanner = () => {
     try {
       const res = await axios.post("http://127.0.0.1:8000/api/sslscanner/scan/", { domain });
       setResult(res.data);
+
+      // If backend returns an object representing saved scan, refresh history
+      // Otherwise push local entry (fallback)
+      if (res.data?.saved && res.data?.scan) {
+        fetchHistory();
+      } else {
+        setHistory(prev => [{ domain, data: res.data, created_at: new Date().toISOString() }, ...prev]);
+      }
     } catch (error) {
       setResult({ error: error.response?.data?.error || error.message });
     }
     setLoading(false);
   };
 
-  const handleDownload = () => {
-    if (!result?.pdf_base64) return alert("No PDF available");
-    // convert base64 to blob and trigger download (safer for larger files)
-    const binary = atob(result.pdf_base64);
-    const len = binary.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binary.charCodeAt(i);
+  // Download handler supports two cases:
+  // 1) history item contains pdf_base64
+  // 2) request server endpoint to return blob PDF (download_pdf flag)
+  const handleDownloadFromBase64 = (pdf_base64, domainName) => {
+  if (!pdf_base64) return alert("No PDF available");
+  const binary = atob(pdf_base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+  const blob = new Blob([bytes], { type: "application/pdf" });
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.setAttribute("download", `${domainName.replace(/\./g,'_')}_ssl_report.pdf`);
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.URL.revokeObjectURL(url);
+};
+
+
+  const handleDownload = async (historyItem) => {
+    // If history item already has base64 PDF, use it
+    if (historyItem?.data?.pdf_base64) {
+      return handleDownloadFromBase64(historyItem.data.pdf_base64, historyItem.domain || domain);
     }
-    const blob = new Blob([bytes], { type: "application/pdf" });
-    const url = window.URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.setAttribute("download", `${domain.replace(/\./g,'_')}_ssl_report.pdf`);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.URL.revokeObjectURL(url);
+
+    // If current result has pdf_base64
+    if (historyItem === "current" && result?.pdf_base64) {
+      return handleDownloadFromBase64(result.pdf_base64, domain);
+    }
+
+    // Otherwise request server to produce blob
+    try {
+      const targetDomain = historyItem?.domain || domain;
+      if (!targetDomain) return alert("No domain to download for.");
+      const res = await axios.post(
+        "http://127.0.0.1:8000/api/sslscanner/scan/",
+        { domain: targetDomain, download_pdf: true },
+        { responseType: "blob" }
+      );
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", `${targetDomain.replace(/\./g,'_')}_ssl_report.pdf`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("PDF download failed:", err);
+      alert("Failed to download PDF. Check server logs or try scanning again.");
+    }
   };
+
+  const visibleHistory = history.slice(0, visibleCount);
 
   return (
     <div className="scanner-container">
-      <h2>🔒 SSL Scanner</h2>
+      <h3 className="title-name">SSL Scanner</h3>
+
       <div className="scanner-form">
+        <label className="url">Domain:</label>
         <input
           type="text"
           placeholder="Enter domain (example.com)"
@@ -65,53 +129,55 @@ const SSLScanner = () => {
         </button>
       </div>
 
+      {/* Current Scan Result */}
       {result && (
         <div className="result">
           {result.error ? (
             <div style={{ color: "crimson" }}>{result.error}</div>
           ) : (
             <>
-              <h3>Result</h3>
-              <table style={{ borderCollapse: "collapse", width: "100%" }}>
+              <h4 className="results-title">Current Scan</h4>
+
+              <table className="result-table">
                 <tbody>
                   <tr>
-                    <td style={{ fontWeight: "bold", width: 200 }}>Domain</td>
-                    <td>{result.result.domain}</td>
+                    <td className="key">Domain</td>
+                    <td>{result.result?.domain || domain}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Issuer</td>
-                    <td>{result.result.issuer}</td>
+                    <td className="key">Issuer</td>
+                    <td>{result.result?.issuer || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Subject</td>
-                    <td>{result.result.subject}</td>
+                    <td className="key">Subject</td>
+                    <td>{result.result?.subject || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Valid From</td>
-                    <td>{result.result.valid_from}</td>
+                    <td className="key">Valid From</td>
+                    <td>{result.result?.valid_from || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Valid To</td>
-                    <td>{result.result.valid_to}</td>
+                    <td className="key">Valid To</td>
+                    <td>{result.result?.valid_to || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Handshake TLS</td>
-                    <td>{result.result.tls_version}</td>
+                    <td className="key">Handshake TLS</td>
+                    <td>{result.result?.tls_version || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>Supported TLS</td>
-                    <td>{(result.result.supported_tls_versions || []).join(", ")}</td>
+                    <td className="key">Supported TLS</td>
+                    <td>{(result.result?.supported_tls_versions || []).join(", ") || "N/A"}</td>
                   </tr>
                   <tr>
-                    <td style={{ fontWeight: "bold" }}>SANs</td>
-                    <td>{(result.result.subject_alt_names || []).join(", ") || "N/A"}</td>
+                    <td className="key">SANs</td>
+                    <td>{(result.result?.subject_alt_names || []).join(", ") || "N/A"}</td>
                   </tr>
                 </tbody>
               </table>
 
               <h4 style={{ marginTop: 12 }}>Vulnerabilities</h4>
-              {result.result.vulnerabilities && result.result.vulnerabilities.length ? (
-                <ul>
+              {result.result?.vulnerabilities && result.result.vulnerabilities.length ? (
+                <ul className="vuln-list">
                   {result.result.vulnerabilities.map((v, idx) => (
                     <li key={idx}>
                       <b>[{(v.priority || "info").toUpperCase()}]</b> {v.desc} {v.suggestion ? ` — ${v.suggestion}` : ""}
@@ -122,13 +188,60 @@ const SSLScanner = () => {
                 <div>No vulnerabilities detected.</div>
               )}
 
-              <button onClick={handleDownload} style={{ marginTop: 12 }}>
-                📥 Download PDF Report
-              </button>
+              <div style={{ marginTop: 12 }}>
+                <button className="download-btn" onClick={() => handleDownload("current")}>
+                  📥 Download PDF Report
+                </button>
+              </div>
             </>
           )}
         </div>
       )}
+
+      {/* Scan History (fetched from backend) */}
+      <div className="history-wrapper">
+        <h3 className="results-title">Past Scan History</h3>
+        {visibleHistory.length === 0 ? (
+          <p>No past scans available.</p>
+        ) : (
+          <table className="history-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Domain</th>
+                <th>Valid To</th>
+                <th>Status</th>
+                <th>Scanned At</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+                {visibleHistory.map((scan, idx) => (
+                  <tr key={idx}>
+                    <td>{idx + 1}</td>
+                    <td>{scan.domain}</td>
+                    <td>{scan.result_json?.valid_to || "N/A"}</td>
+                    <td>{scan.result_json?.vulnerabilities?.length ? "Vulnerable" : "OK"}</td>
+                    <td>{scan.scan_date ? new Date(scan.scan_date).toLocaleString() : new Date().toLocaleString()}</td>
+                    <td>
+                      <button onClick={() => setResult(scan.result_json)}>View</button>
+                      <button onClick={() => handleDownloadFromBase64(scan.pdf_report, scan.domain)}>PDF</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+
+          </table>
+        )}
+
+        {visibleCount < history.length && (
+          <div className="expand-container">
+            <button className="expand-btn" onClick={() => setVisibleCount((prev) => prev + 5)}>
+              Show More
+            </button>
+          </div>
+        )}
+      </div>
 
       <GameModal open={showGame} onClose={() => setShowGame(false)} />
     </div>

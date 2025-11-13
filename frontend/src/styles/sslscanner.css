@@ -1,12 +1,4 @@
-.scanner-container {
-    background: #0d1b2a;
-    padding: 30px;
-    border-radius: 12px;
-    box-shadow: 0 8px 25px rgba(0, 0, 0, 0.4);
-    margin: 20px auto;
-    max-width: 700px;
-    text-align: center;
-}
+
 
 .scanner-container h2,
 .scanner-container h1 {

@@ -3,80 +3,101 @@ import requests
 from urllib.parse import urlparse
 import json
 import io
+import logging
+import os
 
 from django.http import JsonResponse, FileResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET
+from django.views.decorators.http import require_GET, require_http_methods
+from django.utils import timezone
+from django.shortcuts import get_object_or_404
 
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, KeepTogether
 from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 
 from .models import DomainScan
 
+logger = logging.getLogger(__name__)
+
+
+def _normalize_domain(raw_domain: str):
+    parsed = urlparse(raw_domain if "://" in raw_domain else f"http://{raw_domain}")
+    scheme = parsed.scheme or "http"
+    domain = parsed.netloc or parsed.path
+    base_url = f"{scheme}://{domain}"
+    return scheme, domain, base_url
+
+
 @csrf_exempt
+@require_http_methods(["POST"])
 def scan_domain(request):
     """
     POST /api/domainscanner/scan/
     Body JSON: { "domain": "example.com", "download_pdf": true|false }
-    - Performs a small domain probe (DNS -> IP, HTTP GET -> headers & status)
-    - Saves the scan to DB (DomainScan)
-    - If download_pdf is true, returns FileResponse with PDF, else returns JSON result
+    Always saves a DomainScan row; returns JSON or PDF.
     """
-    if request.method != "POST":
-        return JsonResponse({"error": "Only POST allowed"}, status=405)
-
     try:
         data = json.loads(request.body.decode("utf-8"))
-        raw_domain = data.get("domain")
-        if not raw_domain:
-            return JsonResponse({"error": "Domain is required"}, status=400)
+    except Exception:
+        return JsonResponse({"error": "invalid json"}, status=400)
 
-        # Normalize domain & base_url
-        parsed = urlparse(raw_domain if "://" in raw_domain else f"http://{raw_domain}")
-        scheme = parsed.scheme or "http"
-        domain = parsed.netloc or parsed.path
-        base_url = f"{scheme}://{domain}"
+    raw_domain = data.get("domain")
+    if not raw_domain:
+        return JsonResponse({"error": "Domain is required"}, status=400)
 
-        result = {
-            "input": raw_domain,
-            "domain": domain,
-            "scheme": scheme,
-            "base_url": base_url,
-        }
+    scheme, domain, base_url = _normalize_domain(raw_domain)
 
-        # Get IP address
+    # create DB row immediately (so even failures have a record)
+    scan_obj = DomainScan.objects.create(
+        user=request.user if getattr(request, "user", None) and request.user.is_authenticated else None,
+        domain=domain,
+        scheme=scheme,
+        base_url=base_url,
+        status=DomainScan.STATUS_RUNNING,
+        scan_started_at=timezone.now(),
+        results={"input": raw_domain},
+    )
+
+    result = {"input": raw_domain, "domain": domain, "scheme": scheme, "base_url": base_url}
+
+    # Resolve IP
+    try:
+        ip = socket.gethostbyname(domain)
+        result["ip"] = ip
+        scan_obj.ip = ip
+        scan_obj.save(update_fields=["ip"])
+    except Exception as e:
+        result["ip_error"] = str(e)
+        scan_obj.error_message = str(e)
+        scan_obj.save(update_fields=["error_message"])
+
+    # HTTP probe
+    try:
+        resp = requests.get(base_url, timeout=6, allow_redirects=True, headers={"User-Agent": "DomainScanner/1.0"})
+        result["status_code"] = resp.status_code
+        # convert headers to normal dict (truncate long values)
+        headers = {k: (v if isinstance(v, str) else str(v)) for k, v in resp.headers.items()}
+        result["headers"] = headers
+        scan_obj.status_code = resp.status_code
+        scan_obj.headers = headers
+        scan_obj.results = result
+        scan_obj.save(update_fields=["status_code", "headers", "results"])
+    except Exception as e:
+        result["http_error"] = str(e)
+        scan_obj.error_message = (scan_obj.error_message or "") + "\nHTTP error: " + str(e)
+        scan_obj.results = result
+        scan_obj.save(update_fields=["error_message", "results"])
+
+    # finalize status
+    scan_obj.status = DomainScan.STATUS_COMPLETED if not scan_obj.error_message else DomainScan.STATUS_FAILED
+    scan_obj.results = result
+    scan_obj.save(update_fields=["status", "results"])
+
+    # If PDF requested, build and return PDF
+    if data.get("download_pdf"):
         try:
-            ip = socket.gethostbyname(domain)
-            result["ip"] = ip
-        except Exception as e:
-            result["ip_error"] = str(e)
-
-        # Get HTTP headers & status
-        try:
-            resp = requests.get(base_url, timeout=5)
-            result["status_code"] = resp.status_code
-            # convert headers to normal dict (some header values are lists/objects)
-            result["headers"] = {k: v for k, v in resp.headers.items()}
-        except Exception as e:
-            result["http_error"] = str(e)
-
-        # Save the scan to DB (always save, even if PDF requested)
-        try:
-            scan_obj = DomainScan.objects.create(
-                domain=domain,
-                ip=result.get("ip"),
-                status_code=result.get("status_code"),
-                results=result
-            )
-        except Exception as db_e:
-            # don't fail the whole process for DB write issues; just log in result
-            result["db_error"] = str(db_e)
-            scan_obj = None
-
-        # If PDF requested, build and return PDF
-        if data.get("download_pdf"):
             buffer = io.BytesIO()
             doc = SimpleDocTemplate(
                 buffer,
@@ -84,111 +105,147 @@ def scan_domain(request):
                 rightMargin=30,
                 leftMargin=30,
                 topMargin=40,
-                bottomMargin=40
+                bottomMargin=40,
             )
             styles = getSampleStyleSheet()
+            # compact paragraph style for table cells (wraps long text)
+            table_cell_style = ParagraphStyle(
+                "table_cell_style",
+                parent=styles.get("BodyText"),
+                fontName="Helvetica",
+                fontSize=9,
+                leading=11,
+            )
+            key_cell_style = ParagraphStyle(
+                "key_cell_style",
+                parent=styles.get("BodyText"),
+                fontName="Helvetica-Bold",
+                fontSize=9,
+                leading=11,
+            )
+            title_style = styles.get("Title")
+            heading_style = styles.get("Heading3")
             normal = styles["Normal"]
-            title_style = styles["Title"]
-            heading_style = styles["Heading2"]
 
             elements = []
 
-            # Optional logos — if path is invalid, we'll fallback gracefully
-            LOGO_LEFT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
-            LOGO_RIGHT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
-            try:
-                logo_left = Image(LOGO_LEFT_PATH, width=55, height=55)
-            except Exception:
-                logo_left = Paragraph("", normal)
-            try:
-                logo_right = Image(LOGO_RIGHT_PATH, width=70, height=70)
-            except Exception:
-                logo_right = Paragraph("", normal)
+            # Optional logos (safe fallback)
+            LOGO_LEFT_PATH = os.environ.get("REPORT_LOGO_LEFT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
+            LOGO_RIGHT_PATH = os.environ.get("REPORT_LOGO_RIGHT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
 
-            header_table = Table([
-                [logo_left,
-                 Paragraph("<b>Orange Technolab Pvt Ltd<br/>ISO 9001 & 27001 Certified Company</b>", styles["Heading3"]),
-                 logo_right]
-            ], colWidths=[70, 360, 70])
-            header_table.setStyle(TableStyle([
-                ("ALIGN", (0, 0), (0, 0), "LEFT"),
-                ("ALIGN", (1, 0), (1, 0), "CENTER"),
-                ("ALIGN", (2, 0), (2, 0), "RIGHT"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("LEFTPADDING", (1, 0), (1, 0), 10),
-                ("RIGHTPADDING", (1, 0), (1, 0), 10),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 12)
-            ]))
+            def _safe_image(path, width, height):
+                try:
+                    if path and os.path.exists(path):
+                        return Image(path, width=width, height=height)
+                except Exception:
+                    pass
+                return Paragraph("", normal)
+
+            logo_left = _safe_image(LOGO_LEFT_PATH, 55, 55)
+            logo_right = _safe_image(LOGO_RIGHT_PATH, 70, 70)
+
+            # Header table: compute usable page width so we never overflow margins
+            usable_width = doc.pagesize[0] - doc.leftMargin - doc.rightMargin
+            header_cols = [70, usable_width - 140, 70]
+            header_table = Table(
+                [[logo_left, Paragraph("<b>Orange Technolab Pvt. Ltd.<br/> ISO 9001 & 27001 Certified Company<br/></b>", styles["Heading3"]),logo_right]],
+                colWidths=header_cols,
+                hAlign="LEFT",
+            )
+            header_table.setStyle(
+                TableStyle(
+                    [
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+                    ]
+                )
+            )
             elements.append(header_table)
-            elements.append(Spacer(1, 40))
-
-            # Title & meta
-            elements.append(Paragraph("🌐 Domain Scan Report", title_style))
             elements.append(Spacer(1, 12))
 
-            meta_data = [
-                ["Input", result.get("input", "N/A")],
-                ["Domain", result.get("domain", "N/A")],
-                ["Scheme", result.get("scheme", "N/A")],
-                ["Base URL", result.get("base_url", "N/A")],
-                ["IP Address", result.get("ip", "N/A")],
-                ["Status Code", result.get("status_code", "N/A")],
+            # Title & meta
+            elements.append(Paragraph(f"Domain: {domain}", title_style))
+            elements.append(Spacer(1, 8))
+
+            # Build meta table using Paragraphs so values wrap
+            meta_rows = [
+                [Paragraph("Input", key_cell_style), Paragraph(raw_domain, table_cell_style)],
+                [Paragraph("Base URL", key_cell_style), Paragraph(base_url, table_cell_style)],
+                [Paragraph("IP", key_cell_style), Paragraph(result.get("ip", "-"), table_cell_style)],
+                [Paragraph("Status Code", key_cell_style), Paragraph(str(result.get("status_code", "-")), table_cell_style)],
+                [Paragraph("Saved Scan ID", key_cell_style), Paragraph(str(scan_obj.id), table_cell_style)],
+                [Paragraph("Scan Time", key_cell_style), Paragraph((scan_obj.created_at.isoformat() if scan_obj.created_at else "-"), table_cell_style)],
             ]
-            meta_table = Table(meta_data, colWidths=[120, 360])
-            meta_table.setStyle(TableStyle([
-                ("BOX", (0,0), (-1,-1), 1, colors.black),
-                ("GRID", (0,0), (-1,-1), 0.25, colors.grey),
-                ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-            ]))
+            # columns: first 30-35% for keys, rest for values
+            key_col_w = min(200, int(usable_width * 0.35))
+            value_col_w = usable_width - key_col_w
+            meta_table = Table(meta_rows, colWidths=[key_col_w, value_col_w], hAlign="LEFT")
+            meta_table.setStyle(
+                TableStyle(
+                    [
+                        ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
             elements.append(meta_table)
             elements.append(Spacer(1, 12))
 
-            # HTTP Headers section
-            if result.get("headers"):
-                elements.append(Paragraph("📌 HTTP Headers", heading_style))
-                headers = result.get("headers", {})
-                headers_data = [["Header", "Value"]] + [[k, str(v)] for k, v in headers.items()]
-                headers_table = Table(headers_data, colWidths=[200, 280])
-                headers_table.setStyle(TableStyle([
-                    ("BACKGROUND", (0,0), (-1,0), colors.lightgrey),
-                    ("GRID", (0,0), (-1,-1), 0.25, colors.black),
-                    ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
-                ]))
+            # HTTP headers table (if any). Wrap long header values.
+            headers = result.get("headers") or {}
+            if headers:
+                elements.append(Paragraph("HTTP Headers", heading_style))
+                headers_data = [[Paragraph("Header", key_cell_style), Paragraph("Value", key_cell_style)]]
+                for k, v in headers.items():
+                    headers_data.append([Paragraph(str(k), table_cell_style), Paragraph(str(v), table_cell_style)])
+
+                # allocate roughly 30% to header name, 70% to value
+                hdr_key_w = min(200, int(usable_width * 0.30))
+                hdr_val_w = usable_width - hdr_key_w
+                headers_table = Table(headers_data, colWidths=[hdr_key_w, hdr_val_w], hAlign="LEFT")
+                headers_table.setStyle(
+                    TableStyle(
+                        [
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+                            ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                        ]
+                    )
+                )
                 elements.append(headers_table)
-                elements.append(Spacer(1, 12))
+                elements.append(Spacer(1, 8))
 
             # Footer callback
-            def add_page(canvas, doc):
+            def _footer(canvas, doc):
                 canvas.saveState()
-                # optional soft background (comment out if unwanted)
-                # canvas.setFillColor(colors.HexColor("#f6f6f6"))
-                # canvas.rect(0, 0, doc.pagesize[0], doc.pagesize[1], stroke=0, fill=1)
-
-                footer_text = "www.orangetechnolab.com | +91 88660 68968 | sales@orangewebtech.com"
+                footer_text = "www.orangetechnolab.com"
                 canvas.setFont("Helvetica", 9)
-                canvas.setFillColor(colors.black)
-                canvas.drawCentredString(doc.pagesize[0]/2, 20, footer_text)
+                canvas.drawCentredString(doc.pagesize[0] / 2.0, 18, footer_text)
                 canvas.restoreState()
 
-            doc.build(elements, onFirstPage=add_page, onLaterPages=add_page)
+            # Build PDF
+            doc.build(elements, onFirstPage=_footer, onLaterPages=_footer)
             buffer.seek(0)
-
             filename = f"{domain}_report.pdf"
             return FileResponse(buffer, as_attachment=True, filename=filename)
+        except Exception as pdf_e:
+            logger.exception("Failed to generate PDF")
+            return JsonResponse({"error": "PDF generation failed", "details": str(pdf_e)}, status=500)
 
-        # Not a PDF request — return JSON and include DB id if created
-        response_payload = {"scan_saved_id": scan_obj.id if scan_obj else None, "result": result}
-        return JsonResponse(response_payload)
-
-    except Exception as e:
-        return JsonResponse({"error": str(e)}, status=500)
+    # Return JSON result
+    return JsonResponse({"scan_id": scan_obj.id, "result": result})
 
 
 @require_GET
 def past_scans(request):
     """
     GET /api/domainscanner/past/
-    Returns latest domain scans (most recent first).
+    Returns latest scans (up to 50)
     """
     try:
         scans = DomainScan.objects.all().order_by("-created_at")[:50]
@@ -198,12 +255,135 @@ def past_scans(request):
                 "domain": s.domain,
                 "ip": s.ip,
                 "status_code": s.status_code,
-                "headers": s.results.get("headers") if isinstance(s.results, dict) else None,
-                "created_at": s.created_at.isoformat(),
+                "status": s.status,
+                "created_at": s.created_at.isoformat() if s.created_at else None,
                 "results": s.results,
-            }
-            for s in scans
+            } for s in scans
         ]
         return JsonResponse(data, safe=False)
     except Exception as e:
+        logger.exception("past_scans failed")
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@require_GET
+def get_scan(request, scan_id):
+    try:
+        s = get_object_or_404(DomainScan, id=scan_id)
+        return JsonResponse({
+            "id": s.id,
+            "domain": s.domain,
+            "ip": s.ip,
+            "status_code": s.status_code,
+            "status": s.status,
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+            "results": s.results,
+            "error_message": s.error_message,
+        })
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@require_GET
+def download_scan_json(request, scan_id):
+    s = get_object_or_404(DomainScan, id=scan_id)
+    payload = {
+        "id": s.id,
+        "domain": s.domain,
+        "ip": s.ip,
+        "status_code": s.status_code,
+        "status": s.status,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+        "results": s.results,
+    }
+    resp = JsonResponse(payload)
+    resp["Content-Disposition"] = f'attachment; filename="domainscan_{s.id}_{s.domain}.json"'
+    return resp
+
+
+@require_GET
+def download_scan_pdf(request, scan_id):
+    s = get_object_or_404(DomainScan, id=scan_id)
+    # create a tiny PDF containing scan metadata + headers (reuse approach from scan_domain)
+    try:
+        buffer = io.BytesIO()
+        doc = SimpleDocTemplate(
+            buffer,
+            pagesize=letter,
+            rightMargin=30,
+            leftMargin=30,
+            topMargin=40,
+            bottomMargin=40,
+        )
+        styles = getSampleStyleSheet()
+        table_cell_style = ParagraphStyle(
+            "table_cell_style",
+            parent=styles.get("BodyText"),
+            fontName="Helvetica",
+            fontSize=9,
+            leading=11,
+        )
+        key_cell_style = ParagraphStyle(
+            "key_cell_style",
+            parent=styles.get("BodyText"),
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            leading=11,
+        )
+        title_style = styles["Title"]
+        heading_style = styles["Heading3"]
+        normal = styles["Normal"]
+
+        elements = []
+        elements.append(Paragraph(f"Domain Scan Report — {s.domain}", title_style))
+        elements.append(Spacer(1, 12))
+
+        usable_width = doc.pagesize[0] - doc.leftMargin - doc.rightMargin
+        key_col_w = min(200, int(usable_width * 0.35))
+        val_col_w = usable_width - key_col_w
+
+        meta_rows = [
+            [Paragraph("Scan ID", key_cell_style), Paragraph(str(s.id), table_cell_style)],
+            [Paragraph("Domain", key_cell_style), Paragraph(s.domain or "-", table_cell_style)],
+            [Paragraph("IP", key_cell_style), Paragraph(s.ip or "-", table_cell_style)],
+            [Paragraph("Status", key_cell_style), Paragraph(s.status or "-", table_cell_style)],
+            [Paragraph("Status Code", key_cell_style), Paragraph(str(s.status_code or "-"), table_cell_style)],
+            [Paragraph("Scanned At", key_cell_style), Paragraph(s.created_at.isoformat() if s.created_at else "-", table_cell_style)],
+        ]
+        meta_table = Table(meta_rows, colWidths=[key_col_w, val_col_w])
+        meta_table.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                                        ("RIGHTPADDING", (0, 0), (-1, -1), 6)]))
+        elements.append(meta_table)
+        elements.append(Spacer(1, 12))
+
+        headers = s.headers or {}
+        if headers:
+            elements.append(Paragraph("HTTP Headers", heading_style))
+            headers_data = [[Paragraph("Header", key_cell_style), Paragraph("Value", key_cell_style)]]
+            for k, v in headers.items():
+                headers_data.append([Paragraph(str(k), table_cell_style), Paragraph(str(v), table_cell_style)])
+
+            hdr_key_w = min(200, int(usable_width * 0.30))
+            hdr_val_w = usable_width - hdr_key_w
+            headers_table = Table(headers_data, colWidths=[hdr_key_w, hdr_val_w])
+            headers_table.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+                                               ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                               ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                                               ("RIGHTPADDING", (0, 0), (-1, -1), 6)]))
+            elements.append(headers_table)
+
+        def _footer(canvas, doc):
+            canvas.saveState()
+            footer_text = "DomainScanner"
+            canvas.setFont("Helvetica", 9)
+            canvas.drawCentredString(doc.pagesize[0] / 2.0, 18, footer_text)
+            canvas.restoreState()
+
+        doc.build(elements, onFirstPage=_footer, onLaterPages=_footer)
+        buffer.seek(0)
+        return FileResponse(buffer, as_attachment=True, filename=f"domainscan_{s.id}_{s.domain}.pdf")
+    except Exception as e:
+        logger.exception("download_scan_pdf failed")
         return JsonResponse({"error": str(e)}, status=500)
