@@ -1,1 +1,0 @@
-{"id": 24, "target_raw": "192.168.1.0/28", "normalized_target": "192.168.1.0/28", "status": "completed", "created_at": "2025-11-10T11:50:53.992236+00:00", "scan_started_at": "2025-11-10T11:50:53.996045+00:00", "hosts": [], "summary": {"status": "completed", "method": "nmap"}, "total_hosts": 0, "total_open_ports": 0}

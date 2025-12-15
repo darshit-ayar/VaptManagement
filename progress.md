@@ -1099,3 +1099,14 @@ VaptManagement/
 - [2025-12-15 12:05:17] Committing changes:
    • .gitignore
 
+- [2025-12-15 12:16:46] Committing changes:
+   • .dockerignore
+   • backend/scan_24.json
+   • frontend/.env
+   • frontend/package-lock.json
+   • frontend/package.json
+   • frontend/public/index.html
+   • frontend/public/manifest.json
+   • frontend/public/static/model/metadata.json
+   • frontend/public/static/model/model.json
+
