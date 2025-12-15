@@ -1,17 +1,84 @@
-# Python/Django
+####################################
+# Python / Django
+####################################
 __pycache__/
 *.py[cod]
+*.pyo
+*.pyd
+
+# Virtual Environments
+venv/
+env/
+.venv/
+
+# Django DB & runtime
 *.sqlite3
 db.sqlite3
 *.log
-.env
-venv/
+
+# Django generated
 staticfiles/
 media/
-*.DS_Store
 
-# VS Code
-.vscode/
+####################################
+# Environment / Secrets
+####################################
+.env
+.env.*
+*.env
+secrets.json
+config.json
 
-# macOS
+####################################
+# Node / Frontend
+####################################
+frontend/node_modules/
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Build outputs
+dist/
+build/
+
+####################################
+# ZAP / VAPT Outputs (CRITICAL)
+####################################
+zap_reports/
+backend/zap_reports/
+zap_persist/
+
+# Scan artifacts
+scan_reports/
+backend/scan_reports/
+*.html
+*.xml
+*.json
+*.pdf
+
+####################################
+# Nmap / Recon
+####################################
+nmap/
+*.nmap
+*.gnmap
+*.xml
+
+####################################
+# Docker runtime junk
+####################################
+docker-data/
+*.pid
+
+####################################
+# OS / Editor
+####################################
 .DS_Store
+.vscode/
+.idea/
+
+####################################
+# Misc
+####################################
+testfile.txt
+progress.md

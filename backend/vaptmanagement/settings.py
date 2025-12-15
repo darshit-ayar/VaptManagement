@@ -11,33 +11,40 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 """
 
 from pathlib import Path
-from decouple import config
 import os
 from dotenv import load_dotenv
+from datetime import timedelta
 
+# Load environment variables from .env
 load_dotenv()
 
-
-
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
+# Base dir
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# SECURITY: secret from env (fallback to a dev key — change in production)
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-insecure-key-change-this")
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
+# DEBUG from env (string -> boolean)
+DEBUG = os.getenv("DEBUG", "True").lower() in ("1", "true", "yes", "on")
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-lw^irp_+7n6r!s406e81temuqh=sp&=q1)nmeqp%di47fix!i0'
+# ALLOWED_HOSTS from env. If empty, fallback to ["*"] for quick local testing.
+_allowed = os.getenv("ALLOWED_HOSTS", "")
+_allowed_list = [h.strip() for h in _allowed.split(",") if h.strip()]
+ALLOWED_HOSTS = _allowed_list if _allowed_list else ["*"]
 
+# ZAP configuration
+ZAP_API = {
+    "HOST": os.getenv("ZAP_HOST", "zap"),
+    "PORT": int(os.getenv("ZAP_PORT", 8080)),
+    "API_KEY": os.getenv("ZAP_API_KEY", "changeme"),          # fill if you set an API key in ZAP
+    "MAX_SCAN_TIME": int(os.getenv("ZAP_MAX_SCAN_TIME", 60 * 60)),  # seconds; max time for spider+active scan
+}
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
-
-ALLOWED_HOSTS = []
-
+# Where reports go (ensure folder exists)
+ZAP_REPORTS_ROOT = BASE_DIR / "zap_reports"
+ZAP_REPORTS_ROOT.mkdir(parents=True, exist_ok=True)
 
 # Application definition
-
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -45,8 +52,14 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+
+    # third-party
     'rest_framework',
     'rest_framework_simplejwt',
+    'corsheaders',
+    'rest_framework_simplejwt.token_blacklist',
+
+    # local apps
     'accounts',
     'chatbot',
     'sslscanner',
@@ -55,36 +68,23 @@ INSTALLED_APPS = [
     'webappscanner',
     'networkscanner',
     'apiscanner',
-    'corsheaders',
-    'rest_framework_simplejwt.token_blacklist',
 ]
-
-
-
-REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
-    ),
-}
-
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+
+    # cors should be before CommonMiddleware if you expect CORS headers on responses
+    'corsheaders.middleware.CorsMiddleware',
+
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'corsheaders.middleware.CorsMiddleware', 
-    'django.middleware.common.CommonMiddleware',
 ]
 
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-
+CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 
 ROOT_URLCONF = 'vaptmanagement.urls'
@@ -106,11 +106,7 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'vaptmanagement.wsgi.application'
 
-
-
-# Database
-# https://docs.djangoproject.com/en/5.2/ref/settings/#databases
-
+# Database - simple sqlite for local/dev; upgrade to Postgres for prod
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
@@ -118,10 +114,7 @@ DATABASES = {
     }
 }
 
-
 # Password validation
-# https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
-
 AUTH_PASSWORD_VALIDATORS = [
     {
         'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
@@ -137,32 +130,26 @@ AUTH_PASSWORD_VALIDATORS = [
     },
 ]
 
-
 # Internationalization
-# https://docs.djangoproject.com/en/5.2/topics/i18n/
-
 LANGUAGE_CODE = 'en-us'
-
-TIME_ZONE = 'UTC'
-
+TIME_ZONE = os.getenv("TIME_ZONE", "UTC")
 USE_I18N = True
-
 USE_TZ = True
 
-
 # Static files (CSS, JavaScript, Images)
-# https://docs.djangoproject.com/en/5.2/howto/static-files/
-
 STATIC_URL = 'static/'
+STATIC_ROOT = BASE_DIR / "staticfiles"   # collectstatic will place files here
+
+# Media and report dirs
+MEDIA_URL = "/media/"
+MEDIA_ROOT = BASE_DIR / "media"
+REPORTS_DIR = BASE_DIR / "scan_reports"
+REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 # Default primary key field type
-# https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
-
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-
-from datetime import timedelta
-
+# REST framework + JWT config
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
@@ -170,7 +157,7 @@ REST_FRAMEWORK = {
 }
 
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
-    'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=int(os.getenv("JWT_ACCESS_MINUTES", 60))),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=int(os.getenv("JWT_REFRESH_DAYS", 1))),
     'AUTH_HEADER_TYPES': ('Bearer',),
 }

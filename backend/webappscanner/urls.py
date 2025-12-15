@@ -1,11 +1,14 @@
-# backend/webappscanner/urls.py
-
 from django.urls import path
-from .views import run_zap_scan, scan_status, download_pdf_report, scan_history
+from .views import (
+    StartScanView,
+    ScanStatusView,
+    ScanHistoryView,
+    DownloadPDFView,
+)
 
 urlpatterns = [
-    path("scan/", run_zap_scan, name="webapp-scan"),
-    path("status/<str:scan_id>/", scan_status, name="webapp-scan-status"),
-    path("download-pdf/<str:scan_id>/", download_pdf_report, name="webapp-download-pdf"),
-    path("history/", scan_history, name="webapp-scan-history"),
+    path("scan/", StartScanView.as_view(), name="start-scan"),
+    path("status/<int:scan_id>/", ScanStatusView.as_view(), name="scan-status"),
+    path("history/", ScanHistoryView.as_view(), name="scan-history"),
+    path("download-pdf/<int:pk>/", DownloadPDFView.as_view(), name="download-pdf"),
 ]

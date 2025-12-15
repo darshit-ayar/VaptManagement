@@ -1,3 +1,6 @@
+// /Users/darshitayar/Desktop/VaptManagement /frontend/src/features/webappscanner/WebAppScanner.jsx
+
+
 import React, { useState, useEffect, useRef } from "react";
 import "../../styles/webappscanner.css";
 import { useScan } from "../../context/ScanContext";
@@ -9,8 +12,11 @@ const prettyStageLabel = {
   active_scan: "Active Scan",
 };
 
+const API_BASE = "http://localhost:8000/api/webappscanner";
+
 const WebAppScanner = () => {
-  const { setScanRunning, setScanId } = useScan();
+  const { setScanRunning, setScanId: contextSetScanId } = useScan();
+  const [protocol, setProtocol] = useState("https://");
   const [targetUrl, setTargetUrl] = useState("");
   const [scanId, localSetScanId] = useState("");
   const [loading, setLoading] = useState(false);
@@ -34,9 +40,244 @@ const WebAppScanner = () => {
   const [scanHistory, setScanHistory] = useState([]);
   const [visibleCount, setVisibleCount] = useState(3);
 
-  // Fetch history
+  // ---------- Utilities ----------
+  async function safeJsonResponse(res) {
+    const text = await res.text();
+    const contentType = res.headers.get("content-type") || "";
+
+    if (!res.ok) {
+      try {
+        return { ok: false, status: res.status, body: JSON.parse(text), raw: text };
+      } catch {
+        return { ok: false, status: res.status, body: null, raw: text };
+      }
+    }
+
+    if (contentType.includes("application/json")) {
+      try {
+        return { ok: true, status: res.status, body: JSON.parse(text), raw: text };
+      } catch {
+        return { ok: false, status: res.status, body: null, raw: text };
+      }
+    }
+
+    return { ok: false, status: res.status, body: null, raw: text };
+  }
+
+  const updateProgressSafely = (newProgressMap) => {
+    setProgress((prev) => {
+      const next = { ...prev };
+      for (const k of Object.keys(newProgressMap)) {
+        const raw = newProgressMap[k];
+        let reported = 0;
+        if (raw === "done") reported = 100;
+        else if (raw === "timeout") reported = 100;
+        else {
+          const parsed = parseInt(String(raw).replace("%", "").trim()) || 0;
+          reported = parsed;
+        }
+        next[k] = Math.max(next[k] || 0, reported);
+      }
+      return next;
+    });
+  };
+
+  // ---------- Polling ----------
+  const startPolling = (id) => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+
+    pollRef.current = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/status/${id}/`, {
+          headers: { Accept: "application/json" },
+          credentials: "include",
+        });
+        const safe = await safeJsonResponse(res);
+
+        if (!safe.ok) {
+          console.error("[Polling] bad response:", safe.status, safe.raw);
+          setMessage(
+            `❌ Scan error: server returned ${safe.status} — ${String(safe.raw).slice(0, 300)}`
+          );
+          setLoading(false);
+          setScanRunning(false);
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          return;
+        }
+
+        const d = safe.body || {};
+
+        if (Array.isArray(d.progress)) {
+          updateProgressSafely(
+            d.progress.reduce((acc, p) => {
+              acc[p.stage] = p.status;
+              return acc;
+            }, {})
+          );
+        }
+
+        if (d.status === "finished") {
+          setResults(Array.isArray(d.results) ? d.results : []);
+          setMessage(`✅ Scan finished: ${Array.isArray(d.results) ? d.results.length : 0} alerts`);
+          setLoading(false);
+          setScanRunning(false);
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+          refreshHistory();
+        } else if (d.status === "error") {
+          const details = d.details || d.error_message || d.message || "Unknown error";
+          setMessage(`❌ Scan error: ${details}`);
+          setLoading(false);
+          setScanRunning(false);
+          clearInterval(pollRef.current);
+          pollRef.current = null;
+        } else {
+          setMessage(`Scanning — status: ${d.status || "scanning"}`);
+        }
+      } catch (err) {
+        console.error("Polling network error:", err);
+      }
+    }, 1500);
+  };
+
+  // ---------- History ----------
+  const refreshHistory = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/history/`, { headers: { Accept: "application/json" } });
+      const safe = await safeJsonResponse(res);
+      if (!safe.ok) {
+        console.error("[History] bad response:", safe.status, safe.raw);
+        setScanHistory([]);
+        return;
+      }
+      const data = safe.body;
+      if (Array.isArray(data)) setScanHistory(data);
+      else if (Array.isArray(data.scans)) setScanHistory(data.scans);
+      else setScanHistory(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error("Error fetching history:", err);
+      setScanHistory([]);
+    }
+  };
+
+  // ---------- Helpers for URL/protocol handling & validation ----------
+  // Accepts user input; if they paste a full URL (http://... or https://...), we auto-detect
+  const handleTargetChange = (e) => {
+    const v = e.target.value || "";
+    const trimmed = v.trim();
+    if (trimmed.toLowerCase().startsWith("http://")) {
+      setProtocol("http://");
+      setTargetUrl(trimmed.replace(/^(http:\/\/)/i, ""));
+    } else if (trimmed.toLowerCase().startsWith("https://")) {
+      setProtocol("https://");
+      setTargetUrl(trimmed.replace(/^(https:\/\/)/i, ""));
+    } else {
+      setTargetUrl(v);
+    }
+  };
+
+  const handleProtocolChange = (e) => setProtocol(e.target.value);
+
+  // Basic host/path validator (allows domain names, localhost, IPv4, optional port and path)
+  const targetValidator = (candidate) => {
+    if (!candidate) return false;
+    const trimmed = candidate.trim();
+    // allow urls like: example.com, example.com/path, localhost:8000, 127.0.0.1:5000/path
+    const hostRegex = /^(?:(?:localhost)|(?:\d{1,3}(?:\.\d{1,3}){3})|(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,})(?::\d+)?(?:\/.*)?$/;
+    return hostRegex.test(trimmed);
+  };
+
+  // ---------- Submit ----------
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    const raw = (targetUrl || "").trim();
+    if (!raw) {
+      setMessage("Please enter a URL to scan.");
+      return;
+    }
+
+    // Validate the host/path portion (we handle protocol separately)
+    if (!targetValidator(raw)) {
+      setMessage("Invalid URL — please enter a valid domain, IP, or localhost (e.g. example.com, localhost:8000, 192.168.1.10/path).");
+      return;
+    }
+
+    const full = `${protocol}${raw}`;
+
+    setLoading(true);
+    setMessage("⚠️ Don’t switch tabs or let the screen turn off!");
+    setResults([]);
+    setProgress({ open_url: 0, spider: 0, active_scan: 0 });
+
+    try {
+      const res = await fetch(`${API_BASE}/scan/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ target: full }),
+        credentials: "include",
+      });
+
+      const safe = await safeJsonResponse(res);
+      if (!safe.ok) {
+        console.error("[StartScan] bad response:", safe.status, safe.raw);
+        const errMsg = (safe.body && (safe.body.error || safe.body.details)) || safe.raw || "Server error";
+        throw new Error(errMsg);
+      }
+
+      const data = safe.body;
+      if (!data || !data.scan_id) throw new Error("Invalid response from server (no scan_id)");
+
+      localSetScanId(data.scan_id);
+      if (typeof contextSetScanId === "function") contextSetScanId(data.scan_id);
+      setScanRunning(true);
+      startPolling(data.scan_id);
+    } catch (err) {
+      console.error("startScan error:", err);
+      setMessage(err.message || "Could not start scan");
+      setLoading(false);
+      setScanRunning(false);
+    }
+  };
+
+  // ---------- Download ----------
+  const handleDownload = () => {
+    const id = scanId;
+    if (id) {
+      window.open(`${API_BASE}/download-pdf/${id}/`, "_blank");
+    }
+  };
+
+  // ---------- Stop ----------
+  const handleStop = () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+    setLoading(false);
+    setScanRunning(false);
+    setMessage("⏹️ Scan stopped by user.");
+  };
+
+  const calcOverallProgress = () => {
+    const values = Object.values(progress);
+    if (values.length === 0) return 0;
+    return Math.round(values.reduce((a, b) => a + b, 0) / values.length);
+  };
+
+  // Fetch history on mount
   useEffect(() => {
     refreshHistory();
+    return () => {
+      if (pollRef.current) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Warn & protect during scan
@@ -64,7 +305,6 @@ const WebAppScanner = () => {
       clearTimeout(gameTimer);
       window.removeEventListener("beforeunload", onBeforeUnload);
       document.removeEventListener("click", clickInterceptor, true);
-
       if (pollRef.current) {
         clearInterval(pollRef.current);
         pollRef.current = null;
@@ -85,182 +325,81 @@ const WebAppScanner = () => {
     leaveEventRef.current = null;
   };
 
-  const updateProgressSafely = (newProgressMap) => {
-    setProgress((prev) => {
-      const next = { ...prev };
-      for (const k of Object.keys(newProgressMap)) {
-        const raw = newProgressMap[k];
-        let reported = 0;
-        if (raw === "done") reported = 100;
-        else if (raw === "timeout") reported = 100;
-        else {
-          const parsed = parseInt(String(raw).replace("%", "").trim()) || 0;
-          reported = parsed;
-        }
-        next[k] = Math.max(next[k] || 0, reported);
-      }
-      return next;
-    });
-  };
-
-  // polling
-  const startPolling = (id) => {
-    if (pollRef.current) clearInterval(pollRef.current);
-
-    pollRef.current = setInterval(async () => {
-      try {
-        const r = await fetch(`http://localhost:8000/api/webappscanner/status/${id}/`);
-        if (!r.ok) return;
-        const d = await r.json();
-
-        if (d.progress) {
-          updateProgressSafely(
-            d.progress.reduce((acc, p) => {
-              acc[p.stage] = p.status;
-              return acc;
-            }, {})
-          );
-        }
-
-        if (d.status === "finished") {
-          setResults(d.results || []);
-          setMessage(`✅ Scan finished: ${d.results ? d.results.length : 0} alerts`);
-          setLoading(false);
-          setScanRunning(false);
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-          refreshHistory();
-        } else if (d.status === "error") {
-          setMessage(`❌ Scan error: ${d.details}`);
-          setLoading(false);
-          setScanRunning(false);
-          clearInterval(pollRef.current);
-          pollRef.current = null;
-        }
-      } catch {
-        // Ignore network flukes
-      }
-    }, 1500);
-  };
-
-  const refreshHistory = async () => {
-    try {
-      const res = await fetch("http://localhost:8000/api/webappscanner/history/");
-      const data = await res.json();
-      setScanHistory(Array.isArray(data) ? data : data.scans || []);
-    } catch (err) {
-      console.error("Error fetching history:", err);
-    }
-  };
-
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    if (!targetUrl.trim()) {
-      setMessage("Please enter a URL to scan.");
-      return;
-    }
-
-    setLoading(true);
-    setMessage("⚠️ Don’t switch tabs or let the screen turn off!");
-    setResults([]);
-    setProgress({ open_url: 0, spider: 0, active_scan: 0 });
-
-    try {
-      const res = await fetch("http://localhost:8000/api/webappscanner/scan/", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target: targetUrl }),
-        credentials: "include",
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to start scan");
-
-      setScanId(data.scan_id);
-      localSetScanId(data.scan_id);
-      setScanRunning(true);
-      startPolling(data.scan_id);
-    } catch (err) {
-      setMessage(err.message || "Could not start scan");
-      setLoading(false);
-      setScanRunning(false);
-    }
-  };
-
-  const handleDownload = () => {
-    if (scanId) {
-      window.open(`http://localhost:8000/api/webappscanner/download-pdf/${scanId}/`, "_blank");
-    }
-  };
-
-  const handleStop = () => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-    setLoading(false);
-    setScanRunning(false);
-    setMessage("⏹️ Scan stopped by user.");
-  };
-
-  const calcOverallProgress = () => {
-    const values = Object.values(progress);
-    if (values.length === 0) return 0;
-    return Math.round(values.reduce((a, b) => a + b, 0) / values.length);
-  };
-
   return (
     <div className="webapp-container">
-      {/* ⚠️ Top Sticky Warning Banner */}
-      {loading && (
-        <div className="active-scan-banner">
-          ⚠️ An active scan is running — please stay on this tab!
-        </div>
-      )}
+      {loading && <div className="active-scan-banner">⚠️ An active scan is running — please stay on this tab!</div>}
 
       <h4 className="title-nameee">Webapp Scanner</h4>
 
       <form onSubmit={handleSubmit}>
-        <div className="form-row">
-          <label className="url">Target URL:</label>
-          <input
-            type="text"
-            value={targetUrl}
-            onChange={(e) => setTargetUrl(e.target.value)}
-            placeholder="https://example.com"
-          />
-        </div>
+  <div className="form-row">
+    <label className="url">Target URL:</label>
 
-        <div className="form-row" style={{ display: "flex", gap: 8 }}>
-          <button type="submit" disabled={loading}>
-            {loading ? "Scanning..." : "Start Scan"}
-          </button>
-          <button type="button" onClick={handleDownload} disabled={!results.length}>
-            Download PDF
-          </button>
-          {loading && (
-            <button
-              type="button"
-              onClick={handleStop}
-              style={{ backgroundColor: "red", color: "#fff" }}
-            >
-              Stop Scan
-            </button>
-          )}
-        </div>
-      </form>
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        width: "100%",
+        gap: 8,
+      }}
+    >
+      {/* 20% width */}
+      <select
+        style={{
+          flex: "0 0 10%",
+        }}
+        value={protocol}
+        onChange={handleProtocolChange}
+        aria-label="Protocol selector"
+      >
+        <option value="http://">http://</option>
+        <option value="https://">https://</option>
+      </select>
 
-      {/* 🔄 Progress Bar Section */}
+      {/* 80% width */}
+      <input
+        style={{
+          flex: "0 0 86.5%",
+        }}
+        type="text"
+        value={targetUrl}
+        onChange={handleTargetChange}
+        placeholder="example.com or localhost:8000/path"
+        aria-label="Target host and path"
+      />
+    </div>
+  </div>
+
+  <div className="form-row" style={{ display: "flex", gap: 8 }}>
+    <button type="submit" disabled={loading}>
+      {loading ? "Scanning..." : "Start Scan"}
+    </button>
+
+    <button
+      type="button"
+      onClick={handleDownload}
+      disabled={!results.length}
+    >
+      Download PDF
+    </button>
+
+    {loading && (
+      <button
+        type="button"
+        onClick={handleStop}
+        style={{ backgroundColor: "red", color: "#fff" }}
+      >
+        Stop Scan
+      </button>
+    )}
+  </div>
+</form>
+
+
       {loading && (
         <div className="progress-section">
-          <div className="progress-summary">
-            <p>Progress: {calcOverallProgress()}%</p>
-          </div>
-          <div className="progress-bar-wrapper">
-            <div
-              className="progress-bar-fill"
-              style={{ width: `${calcOverallProgress()}%` }}
-            ></div>
-          </div>
+          <div className="progress-summary"><p>Progress: {calcOverallProgress()}%</p></div>
+          <div className="progress-bar-wrapper"><div className="progress-bar-fill" style={{ width: `${calcOverallProgress()}%` }}></div></div>
 
           <div className="progress-stages">
             {Object.keys(prettyStageLabel).map((key) => (
@@ -273,11 +412,8 @@ const WebAppScanner = () => {
         </div>
       )}
 
-      {message && (
-        <p className={message.toLowerCase().includes("error") ? "error" : "success"}>{message}</p>
-      )}
+      {message && <p className={message.toLowerCase().includes("error") ? "error" : "success"}>{message}</p>}
 
-      {/* Results Table */}
       {results.length > 0 && (
         <div className="results-table-wrapper" style={{ marginTop: 20 }}>
           <h2 className="hasehase">Scan Results</h2>
@@ -300,14 +436,10 @@ const WebAppScanner = () => {
                     <td>{i + 1}</td>
                     <td>{r.alert}</td>
                     <td className={`risk-${r.risk?.toLowerCase() || "info"}`}>{r.risk}</td>
-                    <td className="truncate-cell" title={r.url}>
-                      {r.url}
-                    </td>
+                    <td className="truncate-cell" title={r.url}>{r.url}</td>
                     <td>{r.param}</td>
                     <td>{r.cweid}</td>
-                    <td className="truncate-cell" title={r.suggestion}>
-                      {r.suggestion}
-                    </td>
+                    <td className="truncate-cell" title={r.suggestion}>{r.suggestion}</td>
                   </tr>
                 ))}
               </tbody>
@@ -316,7 +448,6 @@ const WebAppScanner = () => {
         </div>
       )}
 
-      {/* History Section */}
       {scanHistory.length > 0 && (
         <div className="past-scans-container">
           <h2 className="history-title">Scan History</h2>
@@ -333,29 +464,15 @@ const WebAppScanner = () => {
               </thead>
               <tbody>
                 {scanHistory.slice(0, visibleCount).map((scan, idx) => {
-                  const dt = new Date(scan.created_at || scan.timestamp);
+                  const dt = new Date(scan.created_at || scan.started_at || scan.timestamp);
                   return (
                     <tr key={scan.id || scan.scan_id}>
                       <td>{idx + 1}</td>
                       <td className="url-cell">{scan.target}</td>
                       <td className="status-cell">{scan.status}</td>
+                      <td>{dt.toLocaleDateString()} {dt.toLocaleTimeString()}</td>
                       <td>
-                        {dt.toLocaleDateString()} {dt.toLocaleTimeString()}
-                      </td>
-                      <td>
-                        <button
-                          className="download-btn"
-                          onClick={() =>
-                            window.open(
-                              `http://localhost:8000/api/webappscanner/download-pdf/${
-                                scan.id || scan.scan_id
-                              }/`,
-                              "_blank"
-                            )
-                          }
-                        >
-                          View PDF
-                        </button>
+                        <button className="download-btn" onClick={() => window.open(`${API_BASE}/download-pdf/${scan.id || scan.scan_id}/`, "_blank")}>View PDF</button>
                       </td>
                     </tr>
                   );
@@ -363,18 +480,10 @@ const WebAppScanner = () => {
               </tbody>
             </table>
           </div>
-          {scanHistory.length > visibleCount && (
-            <button
-              className="expand-btnn"
-              onClick={() => setVisibleCount((prev) => prev + 5)}
-            >
-              Load More
-            </button>
-          )}
+          {scanHistory.length > visibleCount && <button className="expand-btnn" onClick={() => setVisibleCount((prev) => prev + 5)}>Load More</button>}
         </div>
       )}
 
-      {/* Confirm Leave Modal */}
       {showConfirmLeave && (
         <div className="modal-backdrop">
           <div className="modal">
@@ -387,7 +496,6 @@ const WebAppScanner = () => {
         </div>
       )}
 
-      {/* Game Modal */}
       <GameModal open={showGame} onClose={() => setShowGame(false)} />
     </div>
   );

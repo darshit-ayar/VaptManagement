@@ -121,7 +121,7 @@ const DomainScanner = () => {
                         className="download-btn"
                         onClick={() => handleDownload(scan.domain)}
                       >
-                        PDF
+                        View PDF
                       </button>
                     </td>
                   </tr>

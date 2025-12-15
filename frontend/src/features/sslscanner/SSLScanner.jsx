@@ -224,8 +224,7 @@ const SSLScanner = () => {
                     <td>{scan.result_json?.vulnerabilities?.length ? "Vulnerable" : "OK"}</td>
                     <td>{scan.scan_date ? new Date(scan.scan_date).toLocaleString() : new Date().toLocaleString()}</td>
                     <td>
-                      <button onClick={() => setResult(scan.result_json)}>View</button>
-                      <button onClick={() => handleDownloadFromBase64(scan.pdf_report, scan.domain)}>PDF</button>
+                      <button onClick={() => handleDownloadFromBase64(scan.pdf_report, scan.domain)}><b>View PDF</b></button>
                     </td>
                   </tr>
                 ))}

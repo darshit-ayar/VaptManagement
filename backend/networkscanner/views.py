@@ -6,10 +6,9 @@ import socket
 import ssl
 import logging
 import re
-import ipaddress
 import time
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
 from django.conf import settings
@@ -22,6 +21,16 @@ from django.shortcuts import get_object_or_404
 import requests
 import dns.resolver
 import whois
+
+logger = logging.getLogger(__name__)
+
+# Try import nmap (python-nmap). The system nmap binary must also be installed for full scanning.
+try:
+    import nmap  # python-nmap
+    NM_AVAILABLE = True
+except Exception:
+    NM_AVAILABLE = False
+
 from reportlab.platypus import (
     SimpleDocTemplate,
     Table,
@@ -37,41 +46,31 @@ from reportlab.lib import colors
 
 from .models import DomainScan
 
-logger = logging.getLogger(__name__)
-
-# safety caps (kept for single-host context)
+# safety caps (single-host context)
 MAX_HOSTS_ALLOWED = getattr(settings, "VAPT_MAX_HOSTS_ALLOWED", 1024)
 
-# nmap support
-try:
-    import nmap
-
-    NM_AVAILABLE = True
-except Exception:
-    NM_AVAILABLE = False
-
-# defaults
+# defaults (user requested default 1-1024)
 DEFAULT_HTTP_TIMEOUT = getattr(settings, "DOMAIN_SCAN_HTTP_TIMEOUT", 7)
 DEFAULT_NMAP_PORTS = getattr(settings, "DOMAIN_SCAN_NMAP_PORTS", "1-1024")
-DEFAULT_NMAP_ARGS = getattr(settings, "DOMAIN_SCAN_NMAP_ARGS", "-sS -Pn -T3")
+DEFAULT_NMAP_ARGS = getattr(settings, "DOMAIN_SCAN_NMAP_ARGS", "-sS -sV -Pn -T4")
 PDF_HOST_ROW_LIMIT = getattr(settings, "VAPT_PDF_HOST_ROW_LIMIT", 200)
 
-# background executor (small pool)
 EXECUTOR = ThreadPoolExecutor(max_workers=getattr(settings, "VAPT_EXECUTOR_WORKERS", 3))
 
 
 # -------------------------
-# helpers (single-host focused)
+# helpers
 # -------------------------
 def normalize_input(raw: str):
     """
     Return (scheme, host, base_url).
     Accepts: example.com, http://example.com, https://1.2.3.4:8080/path
+    Rejects: CIDR, comma lists and multi-host input (single host only).
     """
     if not raw:
         return None, None, None
     r = raw.strip()
-    # Prevent CIDR / ranges: explicit reject if looks like network range
+    # Prevent CIDR / ranges / comma lists or whitespace-separated multi-targets
     if re.search(r"^\d+\.\d+\.\d+\.\d+/\d+$", r) or ("," in r) or (" " in r and not r.startswith("http")):
         return None, None, None
     if "://" not in r:
@@ -79,17 +78,19 @@ def normalize_input(raw: str):
     parsed = urlparse(r)
     scheme = parsed.scheme or "http"
     host = parsed.netloc or parsed.path
-    # if host still contains '/', strip
     host = host.split("/")[0]
     base = f"{scheme}://{host}"
     return scheme, host, base
 
 
 def parse_port_spec_to_ranges(ports_spec):
+    """
+    parse string like "1-1024" or "22,80,443" to list of (start,end) tuples
+    """
     if not ports_spec:
         return [(1, 1024)]
     ps = str(ports_spec).strip()
-    parts = [p.strip() for p in ps.split(",") if p.strip()]
+    parts = [p.strip() for p in re.split(r"[;,]", ps) if p.strip()]
     ranges = []
     for p in parts:
         if "-" in p:
@@ -99,13 +100,14 @@ def parse_port_spec_to_ranges(ports_spec):
                 e = int(end)
                 if s > e:
                     s, e = e, s
-                ranges.append((s, e))
+                ranges.append((max(1, s), min(65535, e)))
             except Exception:
                 continue
         else:
             try:
                 v = int(p)
-                ranges.append((v, v))
+                if 1 <= v <= 65535:
+                    ranges.append((v, v))
             except Exception:
                 continue
     if not ranges:
@@ -114,6 +116,9 @@ def parse_port_spec_to_ranges(ports_spec):
 
 
 def split_ranges_into_chunks(ranges, chunk_size=128):
+    """
+    Convert list of (s,e) into chunks like ["1-128","129-256",...]
+    """
     chunks = []
     for s, e in ranges:
         current = s
@@ -124,7 +129,9 @@ def split_ranges_into_chunks(ranges, chunk_size=128):
             else:
                 chunks.append(f"{current}-{chunk_end}")
             current = chunk_end + 1
-    return chunks
+    # ensure uniqueness and remove empties
+    cleaned = [c for c in chunks if c and c.strip()]
+    return cleaned
 
 
 def estimate_nmap_chunks_for_ports(ports_spec, chunk_size=128):
@@ -134,32 +141,102 @@ def estimate_nmap_chunks_for_ports(ports_spec, chunk_size=128):
 
 
 # -------------------------
-# single-host nmap wrapper (kept, robust)
+# simple threaded TCP connect fallback scanner
+# -------------------------
+def tcp_port_worker(host, port, timeout=0.6):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return int(port), True, None
+    except Exception as e:
+        return int(port), False, str(e)
+
+
+def parse_port_list_from_ranges(ranges, max_ports=3000):
+    ports = []
+    for s, e in ranges:
+        for p in range(max(1, s), min(65535, e) + 1):
+            ports.append(p)
+            if len(ports) >= max_ports:
+                break
+        if len(ports) >= max_ports:
+            break
+    return sorted(set(ports))
+
+
+def tcp_port_scan(hostname, ports_spec, timeout=0.6, max_workers=200, progress_cb=None):
+    """
+    Threaded TCP connect scan fallback. Returns list of dicts similar to nmap_summary entries.
+    """
+    ranges = parse_port_spec_to_ranges(ports_spec)
+    ports = parse_port_list_from_ranges(ranges, max_ports=3000)
+    if not ports:
+        return []
+
+    open_ports = []
+    worker_count = min(max_workers, len(ports))
+    chunk_notify = max(1, len(ports) // (worker_count * 2))
+
+    with ThreadPoolExecutor(max_workers=worker_count) as ex:
+        futures = {ex.submit(tcp_port_worker, hostname, p, timeout): p for p in ports}
+        done_count = 0
+        for fut in as_completed(futures):
+            done_count += 1
+            try:
+                port, ok, err = fut.result()
+            except Exception as e:
+                port = futures.get(fut, None)
+                ok = False
+                err = str(e)
+            if ok:
+                open_ports.append({"port": int(port), "protocol": "tcp", "state": "open", "name": "", "product": None, "version": None})
+            if callable(progress_cb) and (done_count % chunk_notify == 0 or done_count == len(ports)):
+                try:
+                    progress_cb(1, f"tcp scan {done_count}/{len(ports)} ports for {hostname}")
+                except Exception:
+                    pass
+
+    open_ports.sort(key=lambda x: int(x.get("port", 0)))
+    return open_ports
+
+
+# -------------------------
+# nmap wrapper (robust, handles dict/list formats)
 # -------------------------
 def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_size=128, progress_cb=None):
     """
-    Single-host nmap scan that splits ports into chunks and retries.
-    Returns: {"nmap_summary": [...], "nmap_raw": merged_scan_result, "error": None}
+    Uses python-nmap + system nmap when available.
+    - Splits ports into chunks, runs nmap for each chunk.
+    - Merges raw results and returns consistent summary list.
+    - If nmap unavailable, falls back to tcp connect scan.
     """
+    # If nmap python module or binary is not available, fallback to tcp connect scan
     if not NM_AVAILABLE:
-        return {"error": "local nmap not available", "nmap_summary": [], "nmap_raw": None}
+        logger.warning("python-nmap not available, using tcp connect fallback")
+        try:
+            summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
+            return {"nmap_summary": summary, "nmap_raw": None, "error": None}
+        except Exception as e:
+            return {"nmap_summary": [], "nmap_raw": None, "error": f"tcp fallback failed: {e}"}
 
+    # prepare args (downgrade -sS to -sT if not running as root)
     try:
         running_as_root = (os.geteuid() == 0)
     except Exception:
         running_as_root = False
-    safe_args = str(args)
-    if not running_as_root and "-sS" in safe_args:
+    safe_args = str(args or DEFAULT_NMAP_ARGS)
+    if not running_as_root:
         safe_args = safe_args.replace("-sS", "-sT")
 
     nm = nmap.PortScanner()
     last_exc = None
-    ports_chunks = estimate_nmap_chunks_for_ports(ports, chunk_size=chunk_size)
+    ranges = parse_port_spec_to_ranges(ports)
+    chunks = split_ranges_into_chunks(ranges, chunk_size=chunk_size)
+    if not chunks:
+        chunks = ["1-1024"]
 
     merged_scan = {"scan": {}}
-    summary_map = {}
 
-    for idx, port_chunk in enumerate(ports_chunks, start=1):
+    for idx, port_chunk in enumerate(chunks, start=1):
         attempt_args = safe_args
         chunk_succeeded = False
         for attempt in range(1, retries + 1):
@@ -170,72 +247,144 @@ def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_siz
             except Exception as e:
                 last_exc = e
                 logger.warning("nmap chunk attempt %s failed for %s ports=%s: %s", attempt, target, port_chunk, e)
-                time.sleep(retry_sleep)
+                # degrade aggressiveness then retry, but don't fail the whole scan
                 attempt_args = attempt_args.replace("-T4", "-T3").replace("-T3", "-T2").replace("-sS", "-sT")
-        # progress callback per chunk
+                time.sleep(retry_sleep)
+
+        # progress
         try:
             if callable(progress_cb):
-                if chunk_succeeded:
-                    progress_cb(1, f"nmap chunk {idx}/{len(ports_chunks)} succeeded for {target}")
-                else:
-                    progress_cb(1, f"nmap chunk {idx}/{len(ports_chunks)} failed for {target}")
+                progress_cb(1, f"nmap chunk {idx}/{len(chunks)} for {target}")
         except Exception:
             logger.exception("progress_cb invocation failed")
 
-        if not chunk_succeeded:
-            continue
-
-        raw = nm._scan_result if hasattr(nm, "_scan_result") else {}
+        # merge results from this chunk into merged_scan safely (support both dict/list formats)
         try:
-            if isinstance(raw, dict):
-                scan_map = raw.get("scan", {}) or {}
-                for host_ip, hdata in scan_map.items():
-                    if host_ip not in merged_scan["scan"]:
-                        merged_scan["scan"][host_ip] = {}
-                    for proto_key, proto_data in (hdata or {}).items():
-                        if proto_key not in merged_scan["scan"][host_ip]:
-                            merged_scan["scan"][host_ip][proto_key] = {}
-                        for port_str, info in (proto_data or {}).items():
-                            merged_scan["scan"][host_ip][proto_key][port_str] = info
+            raw = getattr(nm, "_scan_result", {}) or {}
+            scan_map = raw.get("scan", {}) or {}
+            for host_ip, host_data in (scan_map or {}).items():
+                if host_ip not in merged_scan["scan"]:
+                    merged_scan["scan"][host_ip] = {}
+                if not isinstance(host_data, dict):
+                    # unexpected host_data format; skip
+                    continue
+                for proto_key, proto_data in (host_data or {}).items():
+                    # prepare container for this proto
+                    merged_scan["scan"][host_ip].setdefault(proto_key, {})
+                    # Case A: proto_data is dict mapping port->info
+                    if isinstance(proto_data, dict):
+                        for port_str, info in proto_data.items():
+                            try:
+                                # store raw info, string key
+                                merged_scan["scan"][host_ip][proto_key][str(port_str)] = info
+                            except Exception:
+                                continue
+                    # Case B: proto_data is list of entries like [{"port":80,...}, ...]
+                    elif isinstance(proto_data, list):
+                        for entry in proto_data:
+                            if not isinstance(entry, dict):
+                                continue
+                            p = entry.get("port")
+                            if p is None:
+                                # some lists use "portid" key
+                                p = entry.get("portid")
+                            if p is None:
+                                continue
+                            merged_scan["scan"][host_ip][proto_key][str(p)] = entry
+                    else:
+                        # unknown proto_data format: log and skip, do not crash
+                        logger.debug("Unexpected proto_data type for %s: %s", proto_key, type(proto_data))
+        except Exception as e:
+            logger.exception("Failed to merge nmap chunk result: %s", e)
+
+    # Build final consolidated port list across hosts/protocols
+    final_ports = []
+    try:
+        for host_ip, host_data in (merged_scan.get("scan", {}) or {}).items():
+            if not isinstance(host_data, dict):
+                continue
+            for proto, ports_dict in (host_data or {}).items():
+                # ports_dict should be a dict mapping port->info after merging above
+                if isinstance(ports_dict, dict):
+                    for port_str, info in ports_dict.items():
+                        # info can be dict or other; handle robustly
+                        try:
+                            pnum = int(str(port_str))
+                        except Exception:
+                            # sometimes entry uses a 'port' key inside info when port_str is non-numeric
+                            try:
+                                pnum = int(info.get("port", 0)) if isinstance(info, dict) else None
+                            except Exception:
+                                pnum = None
+                        if pnum is None:
+                            continue
+
+                        # Service name resolution
+                        service = ""
+                        if isinstance(info, dict):
+                            # prefer explicit 'name' if non-empty, otherwise 'service'
+                            name_candidate = info.get("name")
+                            if name_candidate and str(name_candidate).strip() and str(name_candidate).strip().lower() != "unknown":
+                                service = str(name_candidate)
+                            else:
+                                svc2 = info.get("service") or info.get("product") or ""
+                                service = str(svc2) if svc2 else ""
+                            product = info.get("product") if isinstance(info.get("product"), str) else info.get("product")
+                            version = info.get("version") if isinstance(info.get("version"), str) else info.get("version")
+                            state = info.get("state") or info.get("status") or None
+                        else:
+                            # info is not dict (rare) — best-effort
+                            product = None
+                            version = None
+                            state = None
+                        final_ports.append(
+                            {
+                                "port": int(pnum),
+                                "protocol": proto,
+                                "state": state,
+                                "name": service,
+                                "product": product,
+                                "version": version,
+                            }
+                        )
+                else:
+                    # ports_dict unexpected - skip
+                    continue
+    except Exception:
+        logger.exception("Failed building final port list from merged_scan")
+
+    # De-duplicate and sort by port
+    try:
+        unique = {}
+        for p in final_ports:
+            key = (int(p.get("port", 0)), p.get("protocol", "tcp"))
+            # prefer 'open' state if duplicates
+            existing = unique.get(key)
+            if existing is None:
+                unique[key] = p
+            else:
+                # choose one with more info
+                if (p.get("state") == "open" and existing.get("state") != "open") or (p.get("product") and not existing.get("product")):
+                    unique[key] = p
+        final_ports = sorted(unique.values(), key=lambda x: int(x.get("port", 0)))
+    except Exception:
+        pass
+
+    # If nmap produced no results, optionally fallback to tcp connect scan to double-check
+    if not final_ports:
+        try:
+            logger.info("nmap returned no ports for %s — attempting tcp connect fallback", target)
+            fallback_summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
+            if fallback_summary:
+                return {"nmap_summary": fallback_summary, "nmap_raw": merged_scan, "error": None}
         except Exception:
-            logger.debug("failed merging raw chunk")
+            pass
 
-        # parse nm result for this chunk to summary_map
-        for h in nm.all_hosts():
-            hostdata = nm[h]
-            parsed = summary_map.get(h, [])
-            for proto in hostdata.all_protocols():
-                ports_dict = hostdata.get(proto, {}) or {}
-                for port, info in ports_dict.items():
-                    try:
-                        pnum = int(port)
-                    except Exception:
-                        pnum = port
-                    parsed.append(
-                        {
-                            "port": int(pnum)
-                            if isinstance(pnum, (int, str)) and str(pnum).isdigit()
-                            else pnum,
-                            "protocol": proto,
-                            "state": info.get("state"),
-                            "name": info.get("name") or info.get("service", ""),
-                            "product": info.get("product"),
-                            "version": info.get("version"),
-                        }
-                    )
-            summary_map[h] = parsed
-
-    # build final summary (first discovered host if any)
-    if summary_map:
-        first_host = next(iter(summary_map))
-        summary = summary_map.get(first_host, [])
-        return {"nmap_summary": summary, "nmap_raw": merged_scan, "error": None}
-    else:
-        return {"nmap_summary": [], "nmap_raw": merged_scan, "error": str(last_exc) if last_exc else None}
+    return {"nmap_summary": final_ports, "nmap_raw": merged_scan, "error": None if final_ports is not None else "no result"}
 
 
 # -------------------------
-# probes
+# probes (HTTP / TLS / WHOIS)
 # -------------------------
 def http_probe(base_url, timeout=DEFAULT_HTTP_TIMEOUT):
     out = {"status_code": None, "final_url": None, "headers": None, "error": None, "elapsed": None}
@@ -244,7 +393,7 @@ def http_probe(base_url, timeout=DEFAULT_HTTP_TIMEOUT):
         out["status_code"] = r.status_code
         out["final_url"] = r.url
         out["headers"] = {k: str(v)[:2000] for k, v in r.headers.items()}
-        out["elapsed"] = r.elapsed.total_seconds()
+        out["elapsed"] = getattr(r, "elapsed", None).total_seconds() if getattr(r, "elapsed", None) else None
     except Exception as e:
         out["error"] = str(e)
     return out
@@ -289,20 +438,23 @@ def run_host_scan(target_host, ports, nmap_args, base_url=None, progress_cb=None
         entry["nmap_error"] = nmap_result.get("error")
     entry["ports"] = nmap_result.get("nmap_summary", [])
 
+    # HTTP probe
     try:
         probe_url = base_url or f"http://{target_host}"
         entry["http"] = http_probe(probe_url)
     except Exception as e:
         entry["http"] = {"error": str(e)}
 
+    # TLS
     entry["tls"] = get_tls_info(target_host)
+    # WHOIS
     if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", target_host):
         entry["whois"] = fetch_whois(target_host)
     return entry
 
 
 # -------------------------
-# background runner (single-host focused)
+# background runner
 # -------------------------
 def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
     scan_obj = DomainScan.objects.filter(id=scan_id).first()
@@ -311,7 +463,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         return
 
     try:
-        # estimate steps based on port chunks + probes
+        # estimate steps
         chunk_size = 128
         port_chunks = estimate_nmap_chunks_for_ports(ports, chunk_size=chunk_size)
         chunks_per_host = max(1, len(port_chunks))
@@ -355,7 +507,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
             ip = target_host
         progress_cb(1, f"resolve {target_host}")
 
-        # Nmap
+        # Nmap (or fallback)
         nmap_res = do_nmap_scan_single(target_host, ports, nmap_args, progress_cb=progress_cb)
         entry = {
             "host": target_host,
@@ -380,6 +532,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         entry["tls"] = get_tls_info(target_host)
         progress_cb(1, f"tls {target_host}")
 
+        # WHOIS (if hostname)
         if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", target_host):
             entry["whois"] = fetch_whois(target_host)
 
@@ -395,7 +548,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         # finalise
         scan_obj.status = DomainScan.STATUS_COMPLETED
         scan_obj.progress = scan_obj.progress_total
-        scan_obj.summary = {"status": "completed", "method": "nmap_single"}
+        scan_obj.summary = {"status": "completed", "method": "nmap_single" if NM_AVAILABLE else "tcp_fallback"}
         try:
             scan_obj.raw_nmap_text = json.dumps(host_results)
         except Exception:
@@ -415,11 +568,15 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
 
 
 # -------------------------
-# API endpoints (single-host)
+# API endpoints
 # -------------------------
 @csrf_exempt
 @require_POST
 def scan_endpoint(request):
+    """
+    Starts a single-host scan. Default ports = DEFAULT_NMAP_PORTS (1-1024),
+    but frontend can override by sending 'ports' in payload (e.g. "1-65535" or "22,80,443").
+    """
     try:
         data = json.loads(request.body.decode("utf-8"))
     except Exception:
@@ -434,12 +591,17 @@ def scan_endpoint(request):
 
     scheme, host, base_url = normalize_input(target_raw)
     if not host:
-        return JsonResponse(
-            {
-                "error": "Invalid target. Only a single hostname, IP or URL is supported. CIDR, ranges, or comma-separated lists are not allowed."
-            },
-            status=400,
-        )
+        return JsonResponse({"error": "Invalid target. CIDR, ranges, or multiple targets are not allowed."}, status=400)
+
+    # estimate steps based on chunks for progress
+    try:
+        chunk_size = 128
+        port_chunks = estimate_nmap_chunks_for_ports(ports, chunk_size=chunk_size)
+        chunks_per_host = max(1, len(port_chunks))
+        steps_per_host = 1 + chunks_per_host + 2  # resolve + nmap chunks + http + tls
+        estimated_total_steps = max(1, steps_per_host)
+    except Exception:
+        estimated_total_steps = 4
 
     # create scan record
     try:
@@ -448,11 +610,10 @@ def scan_endpoint(request):
             target_raw=target_raw,
             normalized_target=str(host),
             created_at=timezone.now(),
-            # FIX: set a real timestamp so NOT NULL constraint is satisfied
-            scan_started_at=timezone.now(),
+            scan_started_at=timezone.now(),  # ensure not-null
             status=DomainScan.STATUS_PENDING,
             progress=0,
-            progress_total=1,
+            progress_total=estimated_total_steps,
             progress_message="Queued",
             total_hosts=0,
             total_open_ports=0,
@@ -576,14 +737,13 @@ def download_scan_json(request, scan_id):
 
 
 # -------------------------
-# PDF generator - header/footer like webapp scanner
+# PDF generator (keeps existing layout)
 # -------------------------
 def generate_scan_pdf_response(scan_obj):
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=letter, rightMargin=30, leftMargin=30, topMargin=40, bottomMargin=60)
     styles = getSampleStyleSheet()
 
-    # paragraph styles for wrapping
     key_style = ParagraphStyle("key_style", parent=styles["BodyText"], fontName="Helvetica-Bold", fontSize=9, leading=11)
     val_style = ParagraphStyle("val_style", parent=styles["BodyText"], fontName="Helvetica", fontSize=9, leading=11)
     title_style = styles["Title"]
@@ -592,9 +752,8 @@ def generate_scan_pdf_response(scan_obj):
 
     elems = []
 
-    # Logos (env override or fallback)
-    logo_left_path = os.environ.get("REPORT_LOGO_LEFT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
-    logo_right_path = os.environ.get("REPORT_LOGO_RIGHT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
+    logo_left_path = os.path.join(settings.MEDIA_ROOT, "OTlogo.jpg")
+    logo_right_path = os.path.join(settings.MEDIA_ROOT, "HomeIcon.png")
 
     def _safe_img(path, w, h):
         try:
@@ -620,7 +779,7 @@ def generate_scan_pdf_response(scan_obj):
     elems.append(Paragraph(f"Deep Network Scan Report — {scan_obj.target_raw}", title_style))
     elems.append(Spacer(1, 8))
 
-    # Meta table (key/value with wrapping)
+    # Meta table
     meta = [
         [Paragraph("Scan ID", key_style), Paragraph(str(scan_obj.id), val_style)],
         [Paragraph("Target", key_style), Paragraph(str(scan_obj.target_raw or "-"), val_style)],
@@ -636,7 +795,6 @@ def generate_scan_pdf_response(scan_obj):
     elems.append(mtable)
     elems.append(Spacer(1, 12))
 
-    # Hosts and ports (wrapped cells)
     hosts = scan_obj.hosts or []
     for idx, h in enumerate(hosts):
         elems.append(Paragraph(f"Host {idx+1}: {h.get('host') or h.get('ip')}", heading_style))
@@ -678,7 +836,6 @@ def generate_scan_pdf_response(scan_obj):
                     ]
                 )
 
-            # columns widths computed from usable_width
             col_w1 = 50
             col_w2 = 60
             col_w3 = 60
@@ -686,7 +843,6 @@ def generate_scan_pdf_response(scan_obj):
             col_w5 = usable_width - (col_w1 + col_w2 + col_w3 + col_w4)
             if col_w5 < 80:
                 col_w5 = 80
-                # shrink col_w4
                 col_w4 = usable_width - (col_w1 + col_w2 + col_w3 + col_w5)
             pt = Table(table_data, colWidths=[col_w1, col_w2, col_w3, col_w4, col_w5], repeatRows=1)
             pt.setStyle(
@@ -704,7 +860,6 @@ def generate_scan_pdf_response(scan_obj):
         if (idx + 1) % 2 == 0:
             elems.append(PageBreak())
 
-    # Footer drawing - use centered text + legend optionally
     def _footer(canvas, doc):
         canvas.saveState()
         footer_text = "www.orangetechnolab.com"

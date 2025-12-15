@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from "react";
-import "/Users/darshitayar/Desktop/VaptManagement /frontend/src/styles/apiscanner.css";
+import '../../styles/apiscanner.css';
+
 import { useScan } from "../../context/ScanContext";
 import GameModal from "../../components/Game/GameModal";
 

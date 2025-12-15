@@ -5,7 +5,8 @@ import datetime
 import traceback
 import io
 import base64
-
+import logging
+import os
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
@@ -13,17 +14,32 @@ from rest_framework import status
 # Try to import cryptography
 try:
     from cryptography import x509
-    from cryptography.x509.oid import NameOID
+    from cryptography.x509.oid import NameOID, ExtensionOID
     from cryptography.hazmat.backends import default_backend
     HAS_CRYPTO = True
 except Exception:
     HAS_CRYPTO = False
 
 # PDF libraries
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
+
+from django.conf import settings
+
+# Local models/serializers (your project already has these)
+from .models import SSLScan
+from .serializers import SSLScanSerializer
+
+logger = logging.getLogger(__name__)
+
+from django.conf import settings
+import os
+
+LOGO_RIGHT_PATH = os.path.join(settings.MEDIA_ROOT, "HomeIcon.png")
+LOGO_LEFT_PATH = os.path.join(settings.MEDIA_ROOT, "OTlogo.jpg")
+
 
 
 def _normalize_domain(raw: str) -> str:
@@ -33,13 +49,17 @@ def _normalize_domain(raw: str) -> str:
     if "://" in domain:
         domain = domain.split("://", 1)[1]
     domain = domain.split("/", 1)[0]
+    # strip possible port if provided by user
+    if ":" in domain:
+        domain = domain.split(":", 1)[0]
     return domain
 
 
 def _connect_and_get_der(domain: str, port: int = 443, timeout: float = 6.0):
     """
-    Try to connect (IPv4/IPv6) and return (der_bytes, tls_version).
-    Raises ConnectionError on failure with last exception message.
+    Connect to a host using SNI; returns tuple:
+      (der_bytes, tls_version_str, negotiated_cipher, pycert_dict)
+    Raises ConnectionError on failure (with useful message).
     """
     last_exc = None
     try:
@@ -54,17 +74,29 @@ def _connect_and_get_der(domain: str, port: int = 443, timeout: float = 6.0):
             sock = socket.socket(af, socket.SOCK_STREAM)
             sock.settimeout(timeout)
             ctx = ssl.create_default_context()
+            # We do not verify here because we want to inspect cert even if invalid
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
+            # prefer modern TLS on client side
             ss = ctx.wrap_socket(sock, server_hostname=domain)
             ss.connect(sa)
             der = ss.getpeercert(binary_form=True)
             tls_version = ss.version()
+            negotiated_cipher = None
+            try:
+                negotiated_cipher = ss.cipher()
+            except Exception:
+                negotiated_cipher = None
+            pycert = None
+            try:
+                pycert = ss.getpeercert()
+            except Exception:
+                pycert = None
             try:
                 ss.close()
             except Exception:
                 pass
-            return der, tls_version
+            return der, tls_version, negotiated_cipher, pycert
         except Exception as e:
             last_exc = e
             try:
@@ -84,13 +116,12 @@ def _connect_and_get_der(domain: str, port: int = 443, timeout: float = 6.0):
 
 def _parse_cert_with_cryptography(der_bytes):
     """
-    Returns parsed info including original datetime objects under keys:
-      - not_before_dt, not_after_dt
-    and ISO strings under not_before, not_after.
+    Returns dict with:
+      subject_cn, issuer, not_before_dt, not_after_dt, not_before, not_after, san, raw_cert
     """
     cert = x509.load_der_x509_certificate(der_bytes, default_backend())
 
-    # Subject CN (if exists)
+    # Subject CN
     subject_cn = ""
     try:
         vals = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
@@ -98,7 +129,7 @@ def _parse_cert_with_cryptography(der_bytes):
     except Exception:
         subject_cn = ""
 
-    # Issuer
+    # Issuer (prefer O or CN)
     issuer_name = ""
     try:
         vals = cert.issuer.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
@@ -116,20 +147,39 @@ def _parse_cert_with_cryptography(der_bytes):
     # SANs
     san = []
     try:
-        ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        ext = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME)
         san = ext.value.get_values_for_type(x509.DNSName)
     except Exception:
         san = []
+
+    # signature algorithm and key info
+    sig_algo = None
+    key_size = None
+    try:
+        if cert.signature_hash_algorithm is not None:
+            sig_algo = cert.signature_hash_algorithm.name
+    except Exception:
+        sig_algo = None
+
+    try:
+        pubkey = cert.public_key()
+        # RSA/ecc introspection
+        if hasattr(pubkey, "key_size"):
+            key_size = getattr(pubkey, "key_size", None)
+    except Exception:
+        key_size = None
 
     return {
         "subject_cn": subject_cn,
         "issuer": issuer_name,
         "not_before_dt": not_before_dt,
         "not_after_dt": not_after_dt,
-        "not_before": not_before_dt.isoformat(),
-        "not_after": not_after_dt.isoformat(),
+        "not_before": not_before_dt.isoformat() if isinstance(not_before_dt, datetime.datetime) else None,
+        "not_after": not_after_dt.isoformat() if isinstance(not_after_dt, datetime.datetime) else None,
         "san": san,
         "raw_cert": cert,
+        "sig_algo": sig_algo,
+        "key_size": key_size,
     }
 
 
@@ -155,7 +205,6 @@ def _parse_cert_fallback(pycert):
     not_after = pycert.get("notAfter")
     san = [x[1] for x in pycert.get("subjectAltName", []) if x[0].lower() == "dnsname"]
 
-    # parsed contains no datetime objects in fallback
     return {
         "subject_cn": subject_cn,
         "issuer": issuer_name,
@@ -165,12 +214,15 @@ def _parse_cert_fallback(pycert):
         "not_after": not_after,
         "san": san,
         "raw_cert": None,
+        "sig_algo": None,
+        "key_size": None,
     }
 
 
 def _check_supported_tls_versions(domain: str, port: int = 443, timeout: float = 3.0):
     """
-    Try to connect forcing specific TLS versions (best-effort). Returns list like ['TLSv1.3','TLSv1.2'].
+    Try to connect forcing specific TLS versions. Returns list like ['TLSv1.3','TLSv1.2'].
+    Behavior depends on system OpenSSL. Best-effort.
     """
     supported = []
     candidates = []
@@ -180,10 +232,10 @@ def _check_supported_tls_versions(domain: str, port: int = 443, timeout: float =
             (tv.TLSv1_3, "TLSv1.3"),
             (tv.TLSv1_2, "TLSv1.2"),
             (tv.TLSv1_1, "TLSv1.1"),
-            (tv.TLSv1, "TLSv1.0"),
+            (tv.TLSv1,   "TLSv1.0"),
         ]
     else:
-        # older Python fallback: we'll still attempt a normal connect (best-effort)
+        # older Python fallback
         candidates = [(None, "TLSv1.2"), (None, "TLSv1.1"), (None, "TLSv1.0")]
 
     for ver_obj, label in candidates:
@@ -195,13 +247,16 @@ def _check_supported_tls_versions(domain: str, port: int = 443, timeout: float =
                 ctx.minimum_version = ctx.maximum_version = ver_obj
             s = socket.create_connection((domain, port), timeout=timeout)
             ss = ctx.wrap_socket(s, server_hostname=domain)
-            # if handshake succeeds, consider label supported
-            ss.close()
+            # handshake succeeded
+            try:
+                ss.close()
+            except Exception:
+                pass
             supported.append(label)
         except Exception:
             continue
 
-    # keep order and uniqueness
+    # uniquify preserving order
     seen = set()
     out = []
     for v in supported:
@@ -211,14 +266,9 @@ def _check_supported_tls_versions(domain: str, port: int = 443, timeout: float =
     return out
 
 
-def _generate_vulns(parsed_cert, supported_tls_versions, domain):
+def _generate_vulns(parsed_cert, tls_version_str, supported_tls_versions, negotiated_cipher, domain):
     """
-    Robust vulnerability derivation:
-      - checks expiry (handles datetimes or ISO strings)
-      - missing SAN
-      - deprecated TLS versions
-      - missing TLS1.3 (informational)
-      - self-signed cert
+    Create vulnerability list from parsed cert / negotiated cipher / tls versions.
     """
     vulns = []
     now = datetime.datetime.utcnow()
@@ -226,13 +276,17 @@ def _generate_vulns(parsed_cert, supported_tls_versions, domain):
     # parse not_after (prefer datetime)
     not_after_dt = parsed_cert.get("not_after_dt")
     if not isinstance(not_after_dt, datetime.datetime):
-        # try parse ISO string if present
         not_after_str = parsed_cert.get("not_after")
         if isinstance(not_after_str, str):
             try:
+                # try common formats
                 not_after_dt = datetime.datetime.fromisoformat(not_after_str)
             except Exception:
-                not_after_dt = None
+                try:
+                    # attempt openssl style parsing
+                    not_after_dt = datetime.datetime.strptime(not_after_str, "%b %d %H:%M:%S %Y %Z")
+                except Exception:
+                    not_after_dt = None
         else:
             not_after_dt = None
 
@@ -243,12 +297,12 @@ def _generate_vulns(parsed_cert, supported_tls_versions, domain):
         elif days_left <= 30:
             vulns.append({"id": "CERT-EXPIRES-SOON", "priority": "medium", "desc": f"Certificate expires in {days_left} days", "suggestion": "Rotate certificate soon"})
 
-    # Deprecated TLS support
+    # Deprecated TLS support (server accepts)
     for v in supported_tls_versions:
         if v in ("TLSv1.0", "TLSv1.1"):
-            vulns.append({"id": "TLS-DEPRECATED", "priority": "high", "desc": f"Server accepts deprecated TLS version {v}", "suggestion": "Disable TLS 1.0/1.1"})
+            vulns.append({"id": "TLS-DEPRECATED", "priority": "high", "desc": f"Server accepts deprecated TLS version {v}", "suggestion": "Disable TLS 1.0/1.1 on server"})
 
-    # Inform if TLS1.3 missing (not a blocker, but useful)
+    # Inform if TLS1.3 missing
     if "TLSv1.3" not in supported_tls_versions and "TLSv1.2" in supported_tls_versions:
         vulns.append({"id": "TLS-NO-1.3", "priority": "low", "desc": "Server supports TLSv1.2 but not TLSv1.3", "suggestion": "Consider enabling TLS1.3"})
 
@@ -256,10 +310,9 @@ def _generate_vulns(parsed_cert, supported_tls_versions, domain):
     san = parsed_cert.get("san") or []
     subject_cn = parsed_cert.get("subject_cn") or ""
     if not san and subject_cn:
-        # sometimes CN-only certs are older and not ideal
         vulns.append({"id": "CERT-NO-SAN", "priority": "low", "desc": "Certificate uses CN but has no SAN entries", "suggestion": "Reissue with SAN"})
 
-    # self-signed detection (if cryptography raw_cert present)
+    # self-signed detection
     raw = parsed_cert.get("raw_cert")
     try:
         if raw is not None:
@@ -268,10 +321,19 @@ def _generate_vulns(parsed_cert, supported_tls_versions, domain):
     except Exception:
         pass
 
-    # hostname mismatch (best-effort): check if domain in SANs or equals CN (simple)
+    # signature algorithm issues (SHA1)
+    sig_algo = parsed_cert.get("sig_algo")
+    if sig_algo and "sha1" in sig_algo.lower():
+        vulns.append({"id": "SIG-SHA1", "priority": "high", "desc": f"Certificate signature uses weak hash algorithm: {sig_algo}", "suggestion": "Re-issue certificate signed with SHA-256 or stronger"})
+
+    # small RSA key
+    key_size = parsed_cert.get("key_size")
+    if key_size and isinstance(key_size, int) and key_size < 2048:
+        vulns.append({"id": "WEAK-KEY", "priority": "high", "desc": f"Public key size is {key_size} bits (too small)", "suggestion": "Use RSA 2048+ or ECDSA with safe curve"})
+
+    # hostname mismatch (best-effort)
     mismatch = True
     if san:
-        # check direct equality or wildcard simple match
         for s in san:
             if s == domain or (s.startswith("*.") and domain.endswith(s[2:])):
                 mismatch = False
@@ -282,22 +344,27 @@ def _generate_vulns(parsed_cert, supported_tls_versions, domain):
                 mismatch = False
 
     if mismatch:
-        # Not always a vulnerability (some servers use different names), but report as info/low
         vulns.append({"id": "CERT-HOST-MISMATCH", "priority": "low", "desc": "Certificate hostname does not match scanned domain", "suggestion": "Ensure certificate SAN/CN includes the domain"})
+
+    # negotiated cipher checks (best-effort)
+    if negotiated_cipher:
+        # negotiated_cipher tuple: (name, protocol_version, secret_bits) or similar
+        try:
+            cipher_name = negotiated_cipher[0] if isinstance(negotiated_cipher, (list, tuple)) else str(negotiated_cipher)
+            cipher_name_low = cipher_name.lower()
+            # common weak indicators
+            weak_indicators = ["rc4", "des", "3des", "export", "null", "anon"]
+            for wi in weak_indicators:
+                if wi in cipher_name_low:
+                    vulns.append({"id": "WEAK-CIPHER", "priority": "high", "desc": f"Server negotiated weak cipher: {cipher_name}", "suggestion": "Disable weak ciphers and TLS_RSA ciphersuites"})
+                    break
+        except Exception:
+            pass
 
     return vulns
 
-from rest_framework.response import Response
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
-from reportlab.lib.pagesizes import letter
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet
 
-# --- Update these paths to your local logo files ---
-LOGO_LEFT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
-LOGO_RIGHT_PATH = "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
-
-def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns):
+def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns, negotiated_cipher):
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer, pagesize=letter, rightMargin=30, leftMargin=30, topMargin=40, bottomMargin=40
@@ -307,45 +374,47 @@ def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns):
     title_style = styles["Title"]
     elements = []
 
-    # --- HEADER: logos + company info ---
-    try:
-        logo_left = Image(LOGO_LEFT_PATH, width=55, height=55)
-        logo_right = Image(LOGO_RIGHT_PATH, width=70, height=70)
-    except Exception:
-        logo_left = Paragraph("", normal)
-        logo_right = Paragraph("", normal)
+    # logos
+    def _safe_image(path, w, h):
+        try:
+            if path:
+                return Image(path, width=w, height=h)
+        except Exception:
+            return Paragraph("", normal)
+        return Paragraph("", normal)
+
+    logo_left = _safe_image(LOGO_LEFT_PATH, 55, 55)
+    logo_right = _safe_image(LOGO_RIGHT_PATH, 70, 70)
 
     header_table = Table([
         [logo_left,
-         Paragraph("<b>Orange Technolab Pvt Ltd<br/>ISO 9001 & 27001 Certified Company</b>", styles["Heading3"]),
+         Paragraph("<b>Orange Technolab Pvt Ltd<br/>ISO 9001 & 27001 Certified<br/>Company</b>", styles["Heading4"]),
          logo_right]
     ], colWidths=[70, 360, 70])
     header_table.setStyle(TableStyle([
-        ("ALIGN", (0,0), (0,0), "LEFT"),
-        ("ALIGN", (1,0), (1,0), "CENTER"),
-        ("ALIGN", (2,0), (2,0), "RIGHT"),
         ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
         ("LEFTPADDING", (1,0), (1,0), 10),
         ("RIGHTPADDING", (1,0), (1,0), 10),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 12)
     ]))
     elements.append(header_table)
-    elements.append(Spacer(1, 50))  # space below logos
-
-    # --- Report Title ---
-    elements.append(Paragraph(f"SSL Report: {domain}", title_style))
     elements.append(Spacer(1, 12))
 
-    # --- Certificate Details Table ---
+    elements.append(Paragraph(f"<b>Target:</b> {domain}", title_style))
+    elements.append(Spacer(1, 6))
+    elements.append(Paragraph(f"<b>Handshake TLS version:</b> {tls_version or 'unknown'}", normal))
+    elements.append(Paragraph(f"<b>Negotiated cipher:</b> {negotiated_cipher or 'unknown'}", normal))
+    elements.append(Spacer(1, 12))
+
     cert_data = [
         ['Field', 'Value'],
         ['Issuer', parsed.get('issuer') or ''],
-        ['Subject', parsed.get('subject_cn') or ''],
+        ['Subject (CN)', parsed.get('subject_cn') or ''],
         ['Valid From', parsed.get('not_before') or 'N/A'],
         ['Valid To', parsed.get('not_after') or 'N/A'],
-        ['Handshake TLS Version', tls_version or 'unknown'],
         ['Supported TLS Versions', ', '.join(supported_versions) or 'N/A'],
         ['Subject Alternative Names', ', '.join(parsed.get('san') or []) or 'N/A'],
+        ['Signature Algorithm', parsed.get('sig_algo') or 'N/A'],
+        ['Public Key Size', str(parsed.get('key_size') or 'N/A')],
     ]
     table = Table(cert_data, colWidths=[150, 350])
     table.setStyle(TableStyle([
@@ -353,15 +422,14 @@ def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns):
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('FONTSIZE', (0, 0), (-1, -1), 10),
-        ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#f7f7f7')),
+        ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#ffffff')),
         ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
         ('VALIGN', (0,0), (-1,-1), 'TOP'),
     ]))
     elements.append(table)
-    elements.append(Spacer(1, 18))
+    elements.append(Spacer(1, 12))
 
-    # --- Vulnerabilities ---
-    elements.append(Paragraph("<b>Vulnerabilities:</b>", styles['Heading2']))
+    elements.append(Paragraph("<b>Vulnerabilities / Findings</b>", styles['Heading2']))
     if vulns:
         for v in vulns:
             elements.append(
@@ -372,16 +440,12 @@ def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns):
             )
             elements.append(Spacer(1, 6))
     else:
-        elements.append(Paragraph("No vulnerabilities detected.", normal))
+        elements.append(Paragraph("No obvious vulnerabilities detected by this scanner.", normal))
 
-    # --- Footer & Background ---
     def add_page(canvas, doc):
         canvas.saveState()
-        # background
-        canvas.setFillColor(colors.HexColor("#f6f6f6"))
-        canvas.rect(0, 0, doc.pagesize[0], doc.pagesize[1], stroke=0, fill=1)
-        # footer
-        footer_text = "www.orangetechnolab.com | +91 88660 68968 | sales@orangewebtech.com"
+        # simple footer
+        footer_text = "www.orangetechnolab.com"
         canvas.setFont("Helvetica", 9)
         canvas.setFillColor(colors.black)
         canvas.drawCentredString(doc.pagesize[0]/2, 20, footer_text)
@@ -392,40 +456,84 @@ def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns):
     return buffer
 
 
+def save_scan_history(domain, status, result_dict, pdf_base64, user=None):
+    try:
+        SSLScan.objects.create(
+            user=user,
+            domain=domain,
+            status=status,
+            expiry_date=result_dict.get("valid_to"),
+            issuer=result_dict.get("issuer"),
+            tls_version=result_dict.get("tls_version"),
+            pdf_report=pdf_base64,
+            result_json=result_dict
+        )
+    except Exception:
+        logger.exception("Failed to save SSL scan history")
+
+
 @api_view(["POST"])
 def scan_ssl(request):
-    import json
-    import base64
-    import traceback
+    """
+    POST payload:
+      { "domain": "example.com", "port": 443 }
+    Returns JSON and base64-encoded PDF (in pdf_base64).
+    """
     try:
-        domain_raw = request.data.get("domain", "")
+        domain_raw = request.data.get("domain", "") or ""
+        port = int(request.data.get("port", 443) or 443)
         if not domain_raw:
             return Response({"error": "Domain required"}, status=400)
 
-        domain = domain_raw.strip()
+        domain = _normalize_domain(domain_raw)
+        if not domain:
+            return Response({"error": "Could not parse domain"}, status=400)
 
-        # --- Mock certificate parsing for example ---
-        parsed = {
-            "issuer": "Let's Encrypt",
-            "subject_cn": domain,
-            "not_before": "2025-01-01",
-            "not_after": "2026-01-01",
-            "san": [domain, f"www.{domain}"]
-        }
-        tls_version = "TLS 1.3"
-        supported_versions = ["TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"]
-        vulns = [
-            {"priority": "high", "desc": "Weak cipher enabled", "suggestion": "Disable weak ciphers"}
-        ]
+        # --- Real certificate fetch ---
+        try:
+            der, tls_version, negotiated_cipher, pycert = _connect_and_get_der(domain, port=port, timeout=6.0)
+        except ConnectionError as ce:
+            return Response({"error": f"Connection failed: {ce}"}, status=502)
+        except Exception as e:
+            logger.exception("Handshake failed")
+            return Response({"error": f"Handshake failed: {e}"}, status=502)
 
-        # --- Generate PDF ---
-        # --- Generate PDF ---
-        pdf_buffer = _generate_pdf(domain, parsed, tls_version, supported_versions, vulns)
-        pdf_base64 = base64.b64encode(pdf_buffer.getvalue()).decode("utf-8")
+        parsed = None
+        if HAS_CRYPTO and der:
+            try:
+                parsed = _parse_cert_with_cryptography(der)
+            except Exception:
+                logger.exception("Cryptography parsing failed; falling back")
+                parsed = None
 
-        # --- Full readable result ---
+        if parsed is None:
+            # fallback to ssl dict if available
+            if pycert:
+                parsed = _parse_cert_fallback(pycert)
+            else:
+                parsed = {
+                    "issuer": "",
+                    "subject_cn": "",
+                    "not_before": None,
+                    "not_after": None,
+                    "san": [],
+                    "not_before_dt": None,
+                    "not_after_dt": None,
+                    "raw_cert": None,
+                    "sig_algo": None,
+                    "key_size": None,
+                }
+
+        # supported TLS versions (best-effort enumeration)
+        supported_versions = _check_supported_tls_versions(domain, port=port, timeout=3.0)
+
+        # Generate findings
+        vulns = _generate_vulns(parsed, tls_version, supported_versions, negotiated_cipher, domain)
+
+        # Build readable result
         readable_result = {
             "domain": domain,
+            "port": port,
             "issuer": parsed.get("issuer"),
             "subject": parsed.get("subject_cn"),
             "subject_alt_names": parsed.get("san"),
@@ -433,41 +541,26 @@ def scan_ssl(request):
             "valid_to": parsed.get("not_after"),
             "tls_version": tls_version,
             "supported_tls_versions": supported_versions,
+            "negotiated_cipher": negotiated_cipher,
             "vulnerabilities": vulns
         }
 
-        # --- Save history ---
-        save_scan_history(domain, "success", readable_result, pdf_base64)
+        # Generate PDF and base64
+        pdf_buffer = _generate_pdf(domain, parsed, tls_version, supported_versions, vulns, negotiated_cipher)
+        pdf_base64 = base64.b64encode(pdf_buffer.getvalue()).decode("utf-8")
 
-        # Return response with PDF for immediate download
+        # Save history (associate user if available)
+        save_scan_history(domain, "success", readable_result, pdf_base64, user=getattr(request, "user", None) if request.user and request.user.is_authenticated else None)
+
         return Response({"result": readable_result, "pdf_base64": pdf_base64})
-
-
     except Exception as exc:
         traceback.print_exc()
+        logger.exception("Unexpected error in scan_ssl")
         return Response({"error": f"Unexpected error: {exc}"}, status=500)
 
 
-from .models import SSLScan
-from .serializers import SSLScanSerializer
-
-# 🧠 After your scan function successfully completes
-def save_scan_history(domain, status, result_dict, pdf_base64):
-    SSLScan.objects.create(
-        domain=domain,
-        status=status,
-        expiry_date=result_dict.get("valid_to"),
-        issuer=result_dict.get("issuer"),
-        tls_version=result_dict.get("tls_version"),
-        pdf_report=pdf_base64,          # store PDF as base64
-        result_json=result_dict          # store full result
-    )
-
-
-
-# 🔍 API to get past scans
 @api_view(["GET"])
 def get_scan_history(request):
-    scans = SSLScan.objects.all().order_by("-scan_date")[:20]  # last 20 scans
+    scans = SSLScan.objects.all().order_by("-scan_date")[:50]  # last 50 scans
     serializer = SSLScanSerializer(scans, many=True)
     return Response(serializer.data)

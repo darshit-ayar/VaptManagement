@@ -64,11 +64,8 @@ def _run_scan_thread(scan_id: int, target: str):
 
     try:
         # Ensure ZAP is available (start it if necessary)
-        try:
-            zap = zap_launcher.get_zap_client()
-        except Exception:
-            zap_launcher.start_zap(wait=True)
-            zap = zap_launcher.get_zap_client()
+        zap_launcher.start_zap(wait=True)
+        zap = zap_launcher.get_zap_client()
 
         # 1) Open target (best-effort)
         try:
@@ -289,9 +286,15 @@ def download_pdf_report(request, scan_id):
 
     elements = []
 
+
+
+    from django.conf import settings
+    import os
+
     # Logo paths: prefer env vars; fallback to your absolute paths (same as webapp scanner)
-    logo_left_path = os.environ.get("REPORT_LOGO_LEFT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
-    logo_right_path = os.environ.get("REPORT_LOGO_RIGHT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
+    logo_left_path = os.path.join(settings.MEDIA_ROOT, "OTlogo.jpg")
+
+    logo_right_path = os.path.join(settings.MEDIA_ROOT, "HomeIcon.png")
 
     left_img = None
     right_img = None
@@ -323,7 +326,6 @@ def download_pdf_report(request, scan_id):
     elements.append(Spacer(1, 14))
 
     # Meta
-    elements.append(Paragraph("API Scan Report", title_style))
     elements.append(Spacer(1, 6))
     elements.append(Paragraph(f"<b>Target:</b> {scan.target}", normal))
     elements.append(Paragraph(f"<b>Scan ID:</b> {scan.id}", normal))

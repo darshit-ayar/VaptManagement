@@ -8,7 +8,8 @@ import WebsiteIcon from "../../assets/domainIcon.png";
 import WebAppIcon from "../../assets/webappIcon.png";
 import APIIcon from "../../assets/apiIcon.png";
 import SSLIcon from "../../assets/sslIcon.png";
-import OTlogo from "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg";
+import OTlogo from "../../assets/OTlogo.jpg";
+
 
 const Home = () => {
   return (

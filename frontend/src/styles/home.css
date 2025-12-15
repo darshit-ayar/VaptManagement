@@ -7,7 +7,7 @@
     text-align: center;
     width: 100%;
     overflow-x: hidden;
-    margin-left: -25px;
+    margin-left: -15px;
     /* 🚫 No more right white gap */
 }
 
@@ -40,6 +40,7 @@
     margin: 0 auto;
     flex-wrap: nowrap;
     overflow: hidden;
+    padding-left: 1.1cm;
 }
 
 /* 🧩 TILE BASE STYLE */

@@ -7,3 +7,34 @@ darshitayar      56612   2.7  2.9 415233808 243792 s003  S+   12:34PM   0:11.23 
 darshitayar      58013   0.0  0.0 410200080   1216 s012  S+   12:37PM   0:00.00 grep ZAP
 
 (venv) darshitayar@Darshits-MacBook-Pro VaptManagement % kill -9 56612    
+
+
+pkill -f zap
+
+
+
+/Applications/ZAP.app/Contents/MacOS/ZAP.sh -daemon -port 8095 -config api.key=changeme -config api.addrs.addr.name='.*' -config api.addrs.addr.regex=true
+
+
+🔥 Stop ALL running containers
+docker stop $(docker ps -aq)
+
+
+🔥 Remove ALL containers
+docker rm -f $(docker ps -aq)
+
+
+
+🔥 Remove ALL images (optional but cleanest reset)
+
+⚠️ Use only if you truly want a fresh world.
+
+docker rmi -f $(docker images -aq)
+
+
+
+🔥 Remove build cache
+docker builder prune -af
+
+docker compose down              
+docker compose up -d --build

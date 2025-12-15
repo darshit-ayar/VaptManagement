@@ -5,17 +5,9 @@ import "../styles/Navbar.css";
 import { Menu } from "lucide-react";
 
 import HomeIcon from "../assets/HomeIcon.png";
-import PhysicalIcon from "../assets/PhysicalIcon.png";
-import MentalIcon from "../assets/MentalIcon.png";
-import PasswordIcon from "../assets/PasswordIcon.png";
-import CyberIcon from "../assets/CyberIcon.png";
 
 const logos = {
   "/home": HomeIcon,
-  "/physical": PhysicalIcon,
-  "/mental": MentalIcon,
-  "/vault": PasswordIcon,
-  "/cyber": CyberIcon,
 };
 
 const Navbar = () => {

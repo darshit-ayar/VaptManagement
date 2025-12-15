@@ -128,10 +128,11 @@ def scan_domain(request):
             normal = styles["Normal"]
 
             elements = []
-
+            from django.conf import settings
+            import os
             # Optional logos (safe fallback)
-            LOGO_LEFT_PATH = os.environ.get("REPORT_LOGO_LEFT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/OTlogo.jpg"
-            LOGO_RIGHT_PATH = os.environ.get("REPORT_LOGO_RIGHT") or "/Users/darshitayar/Desktop/VaptManagement /frontend/src/assets/HomeIcon.png"
+            LOGO_RIGHT_PATH = os.path.join(settings.MEDIA_ROOT, "HomeIcon.png")
+            LOGO_LEFT_PATH = os.path.join(settings.MEDIA_ROOT, "OTlogo.jpg")
 
             def _safe_image(path, width, height):
                 try:

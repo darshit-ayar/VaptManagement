@@ -1,0 +1,75 @@
+version: "3.9"
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: backend
+    volumes:
+      - ./backend:/app
+      - static_volume:/app/staticfiles
+      - ./backend/db.sqlite3:/app/db.sqlite3
+      - ./zap_reports:/app/zap_reports           # <<-- map reports to host
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    depends_on:
+      zap:
+        condition: service_healthy
+    networks:
+      - vapt-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: frontend
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "3000:80"
+    restart: unless-stopped
+    networks:
+      - vapt-net
+
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    container_name: zap
+    command: >
+      zap.sh -daemon
+      -host 0.0.0.0
+      -port 8095
+      -config api.key=changeme
+      -config api.addrs.addr.name=.*
+      -config api.addrs.addr.regex=true
+      -config mode=attack
+      -config ascan.enableScanners=true
+      -config ascan.delayInMs=50
+      -config connection.timeoutInSecs=600
+    ports:
+      - "8095:8095"
+    volumes:
+      - ./zap_persist:/zap/wrk
+    environment:
+      # Give the ZAP JVM more heap (adjust up if you still see crashes)
+      - ZAP_JAVA_OPTS=-Xmx4g
+    mem_limit: 4g         # best-effort host memory cap; remove if your Docker ignores it
+    restart: unless-stopped
+    networks:
+      - vapt-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8095/JSON/core/view/version/?apikey=changeme"]
+      interval: 5s
+      timeout: 3s
+      retries: 25
+
+
+volumes:
+  static_volume:
+
+networks:
+  vapt-net:
+    driver: bridge

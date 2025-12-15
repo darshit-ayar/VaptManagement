@@ -27,10 +27,11 @@
 }
 
 .navbar-title {
-    font-size: 1.8rem;
+    font-size: 2rem;
     font-weight: bold;
     color: #00f9ff;
     text-decoration: none;
+    margin-left: 1pc;
 }
 
 .navbar-links {
@@ -40,7 +41,8 @@
 }
 
 .navbar-links a {
-    color: #ffffff;
+    color: white;
+    font-weight: bold;
     text-decoration: none;
     padding: 6px 12px;
     border-radius: 6px;
@@ -57,7 +59,7 @@
     border: none;
     padding: 8px 14px;
     border-radius: 6px;
-    font-weight: bold;
+    font-weight: 900;
     cursor: pointer;
     transition: background 0.3s ease;
 }
