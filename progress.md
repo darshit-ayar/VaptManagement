@@ -1096,3 +1096,6 @@ VaptManagement/
    • requirements.txt
    • testfile.txt
 
+- [2025-12-15 12:05:17] Committing changes:
+   • .gitignore
+

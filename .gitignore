@@ -1,84 +1,96 @@
-####################################
+#################################
+# OS & Editor junk
+#################################
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+#################################
 # Python / Django
-####################################
+#################################
 __pycache__/
 *.py[cod]
 *.pyo
-*.pyd
-
-# Virtual Environments
-venv/
-env/
-.venv/
-
-# Django DB & runtime
-*.sqlite3
-db.sqlite3
-*.log
-
-# Django generated
-staticfiles/
-media/
-
-####################################
-# Environment / Secrets
-####################################
 .env
 .env.*
-*.env
-secrets.json
-config.json
+venv/
+.venv/
+db.sqlite3
+*.log
+media/
+staticfiles/
 
-####################################
-# Node / Frontend
-####################################
-frontend/node_modules/
+#################################
+# Django migrations cache
+#################################
+**/__pycache__/
+
+#################################
+# Node / React
+#################################
 node_modules/
 npm-debug.log*
+yarn-debug.log*
 yarn-error.log*
-
-# Build outputs
-dist/
 build/
+dist/
+.cache/
 
-####################################
-# ZAP / VAPT Outputs (CRITICAL)
-####################################
+#################################
+# Docker
+#################################
+*.pid
+docker-data/
+docker-volume/
+
+#################################
+# ZAP (THIS IS CRITICAL)
+#################################
+zap.log
+zap.out
+zap.err
 zap_reports/
-backend/zap_reports/
-zap_persist/
-
-# Scan artifacts
-scan_reports/
-backend/scan_reports/
-*.html
+zap_sessions/
+zap_work/
+*.har
 *.xml
 *.json
-*.pdf
 
-####################################
-# Nmap / Recon
-####################################
+#################################
+# Nmap (YES, THIS TOO)
+#################################
 nmap/
 *.nmap
 *.gnmap
 *.xml
 
-####################################
-# Docker runtime junk
-####################################
-docker-data/
-*.pid
+#################################
+# Scan Reports (VERY IMPORTANT)
+#################################
+reports/
+scans/
+results/
+outputs/
 
-####################################
-# OS / Editor
-####################################
-.DS_Store
-.vscode/
-.idea/
+#################################
+# Secrets & Keys
+#################################
+*.key
+*.pem
+*.crt
+*.p12
+*.jks
+secrets/
+credentials/
+apikeys/
 
-####################################
-# Misc
-####################################
-testfile.txt
-progress.md
+
+# ZAP scan outputs
+*.pdf
+*.html
+zap_persist/
+zap_reports/
+reports/
+scans/
+results/
