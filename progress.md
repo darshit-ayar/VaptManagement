@@ -1110,3 +1110,10 @@ VaptManagement/
    • frontend/public/static/model/metadata.json
    • frontend/public/static/model/model.json
 
+- [2025-12-15 12:59:46] Committing changes:
+   • .gitignore
+   • zap_persist/log4j2.properties
+   • zap_persist/scripts/scripts/standalone/OAST Get BOAST Servers.js
+   • zap_persist/scripts/scripts/standalone/OAST Get Interactsh Payloads.js
+   • zap_persist/scripts/templates/extender/OAST Request Handler.js
+

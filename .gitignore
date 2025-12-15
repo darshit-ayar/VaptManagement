@@ -1,14 +1,15 @@
-#################################
+# =========================
 # OS & Editor junk
-#################################
+# =========================
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+*.swp
 
-#################################
+# =========================
 # Python / Django
-#################################
+# =========================
 __pycache__/
 *.py[cod]
 *.pyo
@@ -21,14 +22,12 @@ db.sqlite3
 media/
 staticfiles/
 
-#################################
 # Django migrations cache
-#################################
 **/__pycache__/
 
-#################################
-# Node / React
-#################################
+# =========================
+# React / Frontend
+# =========================
 node_modules/
 npm-debug.log*
 yarn-debug.log*
@@ -36,17 +35,25 @@ yarn-error.log*
 build/
 dist/
 .cache/
+frontend/.env
+frontend/.env.*
 
-#################################
+# Frontend ML models
+frontend/public/static/model/
+
+# =========================
 # Docker
-#################################
+# =========================
 *.pid
 docker-data/
 docker-volume/
+# Only ignore temp volumes, not your actual Dockerfiles if you want them versioned
+# Dockerfile
+# docker-compose.yml
 
-#################################
-# ZAP (THIS IS CRITICAL)
-#################################
+# =========================
+# ZAP (Critical)
+# =========================
 zap.log
 zap.out
 zap.err
@@ -56,26 +63,35 @@ zap_work/
 *.har
 *.xml
 *.json
+*.pdf
+*.html
 
-#################################
-# Nmap (YES, THIS TOO)
-#################################
+# Ignore heavy jar dependencies & local lock files
+zap_persist/addOnData/
+zap_persist/session/
+zap_persist/*.homelock
+
+# =========================
+# Nmap
+# =========================
 nmap/
 *.nmap
 *.gnmap
 *.xml
 
-#################################
-# Scan Reports (VERY IMPORTANT)
-#################################
+# =========================
+# Scan Reports
+# =========================
 reports/
 scans/
 results/
 outputs/
+progress.md
+testfile.txt
 
-#################################
+# =========================
 # Secrets & Keys
-#################################
+# =========================
 *.key
 *.pem
 *.crt
@@ -85,12 +101,8 @@ secrets/
 credentials/
 apikeys/
 
-
-# ZAP scan outputs
-*.pdf
-*.html
-zap_persist/
-zap_reports/
-reports/
-scans/
-results/
+# =========================
+# Misc / Temporary files
+# =========================
+*.bak
+*.tmp
