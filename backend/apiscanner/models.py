@@ -1,5 +1,6 @@
 # apiscanner/models.py
 from django.db import models
+from django.conf import settings
 from django.utils import timezone
 
 
@@ -9,6 +10,7 @@ class APIScan(models.Model):
     - results: list of alert dicts (JSON)
     - progress: list of dicts like {"stage":"spider","status":"42%","ts":<unix>}
     """
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="api_scans")
     target = models.URLField()
     name = models.CharField(max_length=255, blank=True, default="")
     status = models.CharField(max_length=50, default="pending")  # pending, running, finished, error

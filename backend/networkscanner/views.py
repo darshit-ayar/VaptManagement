@@ -24,6 +24,10 @@ import whois
 
 logger = logging.getLogger(__name__)
 
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
 # Try import nmap (python-nmap). The system nmap binary must also be installed for full scanning.
 try:
     import nmap  # python-nmap
@@ -44,7 +48,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 
-from .models import DomainScan
+from .models import NetworkScan
 
 # safety caps (single-host context)
 MAX_HOSTS_ALLOWED = getattr(settings, "VAPT_MAX_HOSTS_ALLOWED", 1024)
@@ -457,7 +461,7 @@ def run_host_scan(target_host, ports, nmap_args, base_url=None, progress_cb=None
 # background runner
 # -------------------------
 def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
-    scan_obj = DomainScan.objects.filter(id=scan_id).first()
+    scan_obj = NetworkScan.objects.filter(id=scan_id).first()
     if not scan_obj:
         logger.error("Missing scan id %s", scan_id)
         return
@@ -470,7 +474,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         steps_per_host = 1 + chunks_per_host + 2  # resolve + nmap chunks + http + tls
         estimated_total_steps = max(1, steps_per_host)
 
-        scan_obj.status = DomainScan.STATUS_RUNNING
+        scan_obj.status = NetworkScan.STATUS_RUNNING
         scan_obj.progress = 0
         scan_obj.progress_total = estimated_total_steps
         scan_obj.progress_message = "Starting scan..."
@@ -546,7 +550,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
             logger.exception("failed to save host snapshot")
 
         # finalise
-        scan_obj.status = DomainScan.STATUS_COMPLETED
+        scan_obj.status = NetworkScan.STATUS_COMPLETED
         scan_obj.progress = scan_obj.progress_total
         scan_obj.summary = {"status": "completed", "method": "nmap_single" if NM_AVAILABLE else "tcp_fallback"}
         try:
@@ -559,7 +563,7 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
     except Exception as e:
         logger.exception("Background scan %s failed", scan_id)
         try:
-            scan_obj.status = DomainScan.STATUS_FAILED
+            scan_obj.status = NetworkScan.STATUS_FAILED
             scan_obj.error_message = str(e)
             scan_obj.progress_message = "Failed"
             scan_obj.save()
@@ -570,17 +574,14 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
 # -------------------------
 # API endpoints
 # -------------------------
-@csrf_exempt
-@require_POST
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
 def scan_endpoint(request):
     """
     Starts a single-host scan. Default ports = DEFAULT_NMAP_PORTS (1-1024),
     but frontend can override by sending 'ports' in payload (e.g. "1-65535" or "22,80,443").
     """
-    try:
-        data = json.loads(request.body.decode("utf-8"))
-    except Exception:
-        return JsonResponse({"error": "invalid json"}, status=400)
+    data = request.data
 
     target_raw = (data.get("target") or "").strip()
     ports = data.get("ports", DEFAULT_NMAP_PORTS)
@@ -605,13 +606,13 @@ def scan_endpoint(request):
 
     # create scan record
     try:
-        scan_obj = DomainScan.objects.create(
-            user=request.user if getattr(request, "user", None) and request.user.is_authenticated else None,
+        scan_obj = NetworkScan.objects.create(
+            user=request.user,
             target_raw=target_raw,
             normalized_target=str(host),
             created_at=timezone.now(),
             scan_started_at=timezone.now(),  # ensure not-null
-            status=DomainScan.STATUS_PENDING,
+            status=NetworkScan.STATUS_PENDING,
             progress=0,
             progress_total=estimated_total_steps,
             progress_message="Queued",
@@ -621,14 +622,14 @@ def scan_endpoint(request):
             summary={"status": "queued"},
         )
     except Exception as e:
-        logger.exception("Failed to create DomainScan record")
+        logger.exception("Failed to create NetworkScan record")
         return JsonResponse({"error": "failed to create scan record", "details": str(e)}, status=500)
 
     try:
         EXECUTOR.submit(background_scan_task, scan_obj.id, host, ports, nmap_args, getattr(request.user, "id", None))
     except Exception as e:
         logger.exception("Failed to schedule background job")
-        scan_obj.status = DomainScan.STATUS_FAILED
+        scan_obj.status = NetworkScan.STATUS_FAILED
         scan_obj.error_message = str(e)
         scan_obj.save()
         return JsonResponse({"error": "failed to schedule scan", "details": str(e)}, status=500)
@@ -636,10 +637,11 @@ def scan_endpoint(request):
     return JsonResponse({"scan_id": scan_obj.id, "message": "scan started"}, status=202)
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def scan_status(request, scan_id):
-    scan = get_object_or_404(DomainScan, id=scan_id)
-    return JsonResponse(
+    scan = get_object_or_404(NetworkScan, id=scan_id, user=request.user)
+    return Response(
         {
             "scan_id": scan.id,
             "status": scan.status,
@@ -653,12 +655,13 @@ def scan_status(request, scan_id):
     )
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def get_scan_result(request, scan_id):
-    scan = get_object_or_404(DomainScan, id=scan_id)
-    return JsonResponse(
+    scan = get_object_or_404(NetworkScan, id=scan_id, user=request.user)
+    return Response(
         {
-            "id": scan.id,
+            "scan_id": scan.id,
             "target_raw": scan.target_raw,
             "normalized_target": scan.normalized_target,
             "status": scan.status,
@@ -676,13 +679,16 @@ def get_scan_result(request, scan_id):
     )
 
 
-@require_GET
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def history_endpoint(request):
     try:
         limit = int(request.GET.get("limit", 50))
     except Exception:
         limit = 50
-    scans = DomainScan.objects.all().order_by("-created_at")[:limit]
+    
+    scans = NetworkScan.objects.filter(user=request.user).order_by("-created_at")[:limit]
     data = [
         {
             "id": s.id,
@@ -695,12 +701,13 @@ def history_endpoint(request):
         }
         for s in scans
     ]
-    return JsonResponse(data, safe=False)
+    return Response(data)
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def past_endpoint(request):
-    scans = DomainScan.objects.all().order_by("-created_at")[:10]
+    scans = NetworkScan.objects.filter(user=request.user).order_by("-created_at")[:10]
     data = [
         {
             "id": s.id,
@@ -713,12 +720,13 @@ def past_endpoint(request):
         }
         for s in scans
     ]
-    return JsonResponse(data, safe=False)
+    return Response(data)
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def download_scan_json(request, scan_id):
-    scan = get_object_or_404(DomainScan, id=scan_id)
+    scan = get_object_or_404(NetworkScan, id=scan_id, user=request.user)
     data = {
         "id": scan.id,
         "target_raw": scan.target_raw,
@@ -874,21 +882,15 @@ def generate_scan_pdf_response(scan_obj):
     return FileResponse(buffer, as_attachment=True, filename=filename, content_type="application/pdf")
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def download_scan_pdf(request, scan_id):
-    scan = get_object_or_404(DomainScan, id=scan_id)
+    scan = get_object_or_404(NetworkScan, id=scan_id, user=request.user)
     return generate_scan_pdf_response(scan)
 
 
-@require_http_methods(["DELETE"])
-@csrf_exempt
+@api_view(['POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
 def clear_history(request):
-    try:
-        if hasattr(request, "user") and request.user and request.user.is_authenticated:
-            DomainScan.objects.filter(user=request.user).delete()
-        else:
-            DomainScan.objects.all().delete()
-        return JsonResponse({"message": "Scan history cleared"}, status=200)
-    except Exception as e:
-        logger.exception("Clear history failed")
-        return JsonResponse({"error": str(e)}, status=500)
+    NetworkScan.objects.filter(user=request.user).delete()
+    return Response({"status": "cleared"})

@@ -1,4 +1,3 @@
-version: "3.9"
 
 services:
   web:
@@ -8,9 +7,10 @@ services:
     container_name: backend
     volumes:
       - ./backend:/app
+      - ./backend/media:/app/media
       - static_volume:/app/staticfiles
       - ./backend/db.sqlite3:/app/db.sqlite3
-      - ./zap_reports:/app/zap_reports           # <<-- map reports to host
+      - ./zap_reports:/app/zap_reports
     env_file:
       - .env
     ports:
@@ -39,9 +39,7 @@ services:
     image: ghcr.io/zaproxy/zaproxy:stable
     container_name: zap
     command: >
-      zap.sh -daemon
-      -host 0.0.0.0
-      -port 8095
+      zap.sh -daemon -host 0.0.0.0 -port 8095
       -config api.key=changeme
       -config api.addrs.addr.name=.*
       -config api.addrs.addr.regex=true
@@ -54,9 +52,8 @@ services:
     volumes:
       - ./zap_persist:/zap/wrk
     environment:
-      # Give the ZAP JVM more heap (adjust up if you still see crashes)
       - ZAP_JAVA_OPTS=-Xmx4g
-    mem_limit: 4g         # best-effort host memory cap; remove if your Docker ignores it
+    mem_limit: 4g
     restart: unless-stopped
     networks:
       - vapt-net
@@ -65,7 +62,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 25
-
 
 volumes:
   static_volume:

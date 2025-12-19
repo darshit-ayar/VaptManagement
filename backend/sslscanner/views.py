@@ -55,63 +55,41 @@ def _normalize_domain(raw: str) -> str:
     return domain
 
 
-def _connect_and_get_der(domain: str, port: int = 443, timeout: float = 6.0):
+def _connect_and_get_der(domain: str, port: int = 443, timeout: float = 5.0):
     """
-    Connect to a host using SNI; returns tuple:
-      (der_bytes, tls_version_str, negotiated_cipher, pycert_dict)
-    Raises ConnectionError on failure (with useful message).
+    Robust TLS connection with IPv4 preference and fast-fail.
     """
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
     last_exc = None
+
     try:
-        infos = socket.getaddrinfo(domain, port, proto=socket.IPPROTO_TCP)
+        # Force IPv4 first (huge reliability boost)
+        infos = socket.getaddrinfo(
+            domain,
+            port,
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM
+        )
     except Exception as e:
-        raise ConnectionError(f"DNS/getaddrinfo failed: {e}")
+        raise ConnectionError(f"DNS resolution failed: {e}")
 
     for af, socktype, proto, canonname, sa in infos:
-        sock = None
-        ss = None
         try:
-            sock = socket.socket(af, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            ctx = ssl.create_default_context()
-            # We do not verify here because we want to inspect cert even if invalid
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            # prefer modern TLS on client side
-            ss = ctx.wrap_socket(sock, server_hostname=domain)
-            ss.connect(sa)
-            der = ss.getpeercert(binary_form=True)
-            tls_version = ss.version()
-            negotiated_cipher = None
-            try:
-                negotiated_cipher = ss.cipher()
-            except Exception:
-                negotiated_cipher = None
-            pycert = None
-            try:
-                pycert = ss.getpeercert()
-            except Exception:
-                pycert = None
-            try:
-                ss.close()
-            except Exception:
-                pass
-            return der, tls_version, negotiated_cipher, pycert
+            with socket.create_connection(sa, timeout=timeout) as sock:
+                with ctx.wrap_socket(sock, server_hostname=domain) as ss:
+                    der = ss.getpeercert(binary_form=True)
+                    tls_version = ss.version()
+                    negotiated_cipher = ss.cipher()
+                    pycert = ss.getpeercert()
+                    return der, tls_version, negotiated_cipher, pycert
         except Exception as e:
             last_exc = e
-            try:
-                if ss:
-                    ss.close()
-            except Exception:
-                pass
-            try:
-                if sock:
-                    sock.close()
-            except Exception:
-                pass
             continue
 
-    raise ConnectionError(f"Could not connect to target ({last_exc})")
+    raise ConnectionError(f"TLS handshake failed: {last_exc}")
 
 
 def _parse_cert_with_cryptography(der_bytes):
@@ -559,8 +537,15 @@ def scan_ssl(request):
         return Response({"error": f"Unexpected error: {exc}"}, status=500)
 
 
+from rest_framework.decorators import permission_classes
+from rest_framework.permissions import IsAuthenticated
+
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def get_scan_history(request):
-    scans = SSLScan.objects.all().order_by("-scan_date")[:50]  # last 50 scans
+    if request.user.is_authenticated:
+        scans = SSLScan.objects.filter(user=request.user).order_by("-scan_date")[:50]
+    else:
+        scans = SSLScan.objects.none()
     serializer = SSLScanSerializer(scans, many=True)
     return Response(serializer.data)

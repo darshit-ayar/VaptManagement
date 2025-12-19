@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import DomainScan, HostResult
+from .models import NetworkScan, HostResult
 
 
 class HostResultSerializer(serializers.ModelSerializer):
@@ -8,9 +8,9 @@ class HostResultSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 
-class DomainScanSerializer(serializers.ModelSerializer):
+class NetworkScanSerializer(serializers.ModelSerializer):
     host_results = HostResultSerializer(many=True, read_only=True)
 
     class Meta:
-        model = DomainScan
+        model = NetworkScan
         fields = "__all__"

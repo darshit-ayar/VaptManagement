@@ -25,7 +25,10 @@ const SSLScanner = () => {
 
   const fetchHistory = async () => {
     try {
-      const res = await axios.get("http://127.0.0.1:8000/api/sslscanner/history/");
+      const token = localStorage.getItem("access");
+      const res = await axios.get("http://127.0.0.1:8000/api/sslscanner/history/", {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
       // Expecting an array of past scans from backend
       setHistory(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
@@ -39,7 +42,11 @@ const SSLScanner = () => {
     setLoading(true);
     setResult(null);
     try {
-      const res = await axios.post("http://127.0.0.1:8000/api/sslscanner/scan/", { domain });
+      const token = localStorage.getItem("access");
+      const res = await axios.post("http://127.0.0.1:8000/api/sslscanner/scan/",
+        { domain },
+        { headers: { "Authorization": `Bearer ${token}` } }
+      );
       setResult(res.data);
 
       // If backend returns an object representing saved scan, refresh history
@@ -59,21 +66,21 @@ const SSLScanner = () => {
   // 1) history item contains pdf_base64
   // 2) request server endpoint to return blob PDF (download_pdf flag)
   const handleDownloadFromBase64 = (pdf_base64, domainName) => {
-  if (!pdf_base64) return alert("No PDF available");
-  const binary = atob(pdf_base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-  const blob = new Blob([bytes], { type: "application/pdf" });
-  const url = window.URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.setAttribute("download", `${domainName.replace(/\./g,'_')}_ssl_report.pdf`);
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.URL.revokeObjectURL(url);
-};
+    if (!pdf_base64) return alert("No PDF available");
+    const binary = atob(pdf_base64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: "application/pdf" });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.setAttribute("download", `${domainName.replace(/\./g, '_')}_ssl_report.pdf`);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+  };
 
 
   const handleDownload = async (historyItem) => {
@@ -91,15 +98,19 @@ const SSLScanner = () => {
     try {
       const targetDomain = historyItem?.domain || domain;
       if (!targetDomain) return alert("No domain to download for.");
+      const token = localStorage.getItem("access");
       const res = await axios.post(
         "http://127.0.0.1:8000/api/sslscanner/scan/",
         { domain: targetDomain, download_pdf: true },
-        { responseType: "blob" }
+        {
+          responseType: "blob",
+          headers: { "Authorization": `Bearer ${token}` }
+        }
       );
       const url = window.URL.createObjectURL(new Blob([res.data]));
       const link = document.createElement("a");
       link.href = url;
-      link.setAttribute("download", `${targetDomain.replace(/\./g,'_')}_ssl_report.pdf`);
+      link.setAttribute("download", `${targetDomain.replace(/\./g, '_')}_ssl_report.pdf`);
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -216,19 +227,19 @@ const SSLScanner = () => {
               </tr>
             </thead>
             <tbody>
-                {visibleHistory.map((scan, idx) => (
-                  <tr key={idx}>
-                    <td>{idx + 1}</td>
-                    <td>{scan.domain}</td>
-                    <td>{scan.result_json?.valid_to || "N/A"}</td>
-                    <td>{scan.result_json?.vulnerabilities?.length ? "Vulnerable" : "OK"}</td>
-                    <td>{scan.scan_date ? new Date(scan.scan_date).toLocaleString() : new Date().toLocaleString()}</td>
-                    <td>
-                      <button onClick={() => handleDownloadFromBase64(scan.pdf_report, scan.domain)}><b>View PDF</b></button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
+              {visibleHistory.map((scan, idx) => (
+                <tr key={idx}>
+                  <td>{idx + 1}</td>
+                  <td>{scan.domain}</td>
+                  <td>{scan.result_json?.valid_to || "N/A"}</td>
+                  <td>{scan.result_json?.vulnerabilities?.length ? "Vulnerable" : "OK"}</td>
+                  <td>{scan.scan_date ? new Date(scan.scan_date).toLocaleString() : new Date().toLocaleString()}</td>
+                  <td>
+                    <button onClick={() => handleDownloadFromBase64(scan.pdf_report, scan.domain)}><b>View PDF</b></button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
 
           </table>
         )}

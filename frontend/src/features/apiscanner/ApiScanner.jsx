@@ -34,12 +34,18 @@ export default function ApiScanner() {
     if (scanId) {
       poll = setInterval(async () => {
         try {
-          const res = await fetch(`${API_BASE}/status/${scanId}/`);
+          const token = localStorage.getItem("access");
+          const res = await fetch(`${API_BASE}/status/${scanId}/`, {
+            headers: { "Authorization": `Bearer ${token}` }
+          });
           const d = await res.json();
           if (res.ok) {
             setProgress(d.progress || []);
             if (d.status === "finished") {
-              const rr = await fetch(`${API_BASE}/results/${scanId}/`);
+              const token = localStorage.getItem("access");
+              const rr = await fetch(`${API_BASE}/results/${scanId}/`, {
+                headers: { "Authorization": `Bearer ${token}` }
+              });
               const rd = await rr.json();
               setResults(rd.results || []);
               setMessage(`✅ Scan finished: ${rd.results.length} alerts`);
@@ -85,9 +91,13 @@ export default function ApiScanner() {
     setScanRunning(true);
 
     try {
+      const token = localStorage.getItem("access");
       const res = await fetch(`${API_BASE}/scan/`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
         body: JSON.stringify({ target: targetUrl }),
       });
       const d = await res.json();
@@ -106,9 +116,29 @@ export default function ApiScanner() {
     }
   };
 
-  const downloadPdf = (id) => {
+  const downloadPdf = async (id) => {
     if (!id) return;
-    window.open(`${API_BASE}/download-pdf/${id}/`, "_blank");
+    try {
+      const token = localStorage.getItem("access");
+      const res = await fetch(`${API_BASE}/download-pdf/${id}/`, {
+        headers: {
+          "Authorization": `Bearer ${token}`
+        }
+      });
+      if (!res.ok) throw new Error("Download failed");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `api_scan_${id}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Download error:", err);
+      setMessage("Failed to download PDF");
+    }
   };
 
   const getPercent = () => {
@@ -122,7 +152,10 @@ export default function ApiScanner() {
 
   const fetchPastScans = async () => {
     try {
-      const res = await fetch(`${API_BASE}/past-scans/`);
+      const token = localStorage.getItem("access");
+      const res = await fetch(`${API_BASE}/past-scans/`, {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
       const data = await res.json();
       if (res.ok) setPastScans(data || []);
     } catch (err) {
@@ -192,7 +225,7 @@ export default function ApiScanner() {
                 return (
                   <tr key={scan.id}>
                     <td>{idx + 1}</td>
-                     <td className="url-cell">{scan.target}</td>
+                    <td className="url-cell">{scan.target}</td>
                     <td className="status-cell">{scan.status}</td>
                     <td>{dt.toLocaleDateString()} {dt.toLocaleTimeString()}</td>
                     <td>

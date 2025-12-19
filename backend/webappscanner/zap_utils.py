@@ -5,7 +5,8 @@ import logging
 import re
 import uuid
 from typing import Optional, Tuple, Dict, Any, List
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
+import pathlib
 import requests
 from requests.exceptions import RequestException
 import http.client as http_client
@@ -13,18 +14,25 @@ import http.client as http_client
 # -----------------------
 # CONFIG
 # -----------------------
-ZAP_HOST = os.getenv("ZAP_HOST", "zap")
-ZAP_PORT = os.getenv("ZAP_PORT", "8095")
+# -----------------------
+# CONFIG (fail-fast: require env vars)
+# -----------------------
+ZAP_HOST = os.getenv("ZAP_HOST")
+ZAP_PORT = os.getenv("ZAP_PORT")
+if not ZAP_HOST or not ZAP_PORT:
+    raise RuntimeError("ZAP_HOST and ZAP_PORT must be set in the environment (no defaults).")
+
 ZAP_API_BASE = f"http://{ZAP_HOST}:{ZAP_PORT}"
 ZAP_API_KEY = os.getenv("ZAP_API_KEY")
 if not ZAP_API_KEY:
-    raise RuntimeError("ZAP_API_KEY is not set in environment variables")
+    raise RuntimeError("ZAP_API_KEY must be set (ZAP API key is enabled)")
 
 
 ZAP_MAX_SCAN_TIME = int(os.getenv("ZAP_MAX_SCAN_TIME", 3600))  # seconds
 ZAP_RETRY_ASCAN = int(os.getenv("ZAP_RETRY_ASCAN", 3))
 ZAP_JSON_RETRIES = int(os.getenv("ZAP_JSON_RETRIES", 5))
 ZAP_JSON_RETRY_BACKOFF = float(os.getenv("ZAP_JSON_RETRY_BACKOFF", 0.6))
+
 
 # Safety thresholds
 ZAP_STALL_TIMEOUT = int(os.getenv("ZAP_STALL_TIMEOUT", 120))  # seconds of no-progress before failing
@@ -34,6 +42,7 @@ BASE_REPORT_DIR = os.getenv("ZAP_REPORTS_ROOT", "zap_reports")
 os.makedirs(BASE_REPORT_DIR, exist_ok=True)
 
 logger = logging.getLogger(__name__)
+# Avoid adding multiple handlers if already present
 if not logger.handlers:
     h = logging.StreamHandler()
     h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s"))
@@ -142,6 +151,21 @@ def _probe_zap_version() -> Tuple[bool, str]:
         return True, str(resp)
     except Exception as e:
         return False, f"Version check failed: {e}"
+
+
+def wait_for_zap_internal(timeout: int = 60, interval: float = 2.0):
+    """Defensive wait used inside Python if needed: polls ZAP until it responds."""
+    start = time.time()
+    while time.time() - start < timeout:
+        try:
+            resp = _zap_get_json("core", "view", "version", {}, timeout=3)
+            # success if we got any response
+            logger.info("wait_for_zap_internal: success %s", resp)
+            return True
+        except Exception as e:
+            logger.debug("wait_for_zap_internal: still waiting (%s)", e)
+            time.sleep(interval)
+    raise RuntimeError("ZAP did not become ready within timeout")
 
 
 # -----------------------
@@ -318,20 +342,14 @@ def _select_safe_scanner_ids(preferred_ids: Optional[List[str]] = None,
                              max_select: int = 3) -> List[str]:
     """
     Query ZAP for available scanners and return a short list of valid scanner ids.
-    Strategy:
-      1. If preferred_ids provided, return intersection of available ids and them.
-      2. Otherwise, try to pick scanners whose name matches keyword_candidates.
-      3. Fallback: return the first `max_select` scanner ids from the list.
     """
     try:
         resp = _zap_get_json("ascan", "view", "scanners", {}, timeout=20)
         scanners = []
         if isinstance(resp, dict):
-            # some ZAP versions return {'scanners': [...]}
             if "scanners" in resp and isinstance(resp["scanners"], list):
                 scanners = resp["scanners"]
             else:
-                # try any list contained in resp
                 for v in resp.values():
                     if isinstance(v, list):
                         scanners = v
@@ -352,14 +370,11 @@ def _select_safe_scanner_ids(preferred_ids: Optional[List[str]] = None,
             logger.debug("No scanners discovered from ascan/view/scanners")
             return []
 
-        # Preferred ids intersection
         if preferred_ids:
             validated = [sid for sid in preferred_ids if sid in available]
             if validated:
-                logger.debug(f"_select_safe_scanner_ids: using preferred intersection: {validated}")
                 return validated[:max_select]
 
-        # Keyword matching
         keywords = [k.lower() for k in (keyword_candidates or ["xss", "cross site", "sql injection", "sqli", "csrf", "directory"])]
         matched = []
         for sid, name in available.items():
@@ -371,14 +386,10 @@ def _select_safe_scanner_ids(preferred_ids: Optional[List[str]] = None,
             if len(matched) >= max_select:
                 break
         if matched:
-            logger.debug(f"_select_safe_scanner_ids: matched by keywords: {matched}")
             return matched[:max_select]
 
-        # Fallback: take the first few scanner ids (deterministic sorted by id)
         sorted_ids = sorted(available.keys(), key=lambda x: int(x) if x.isdigit() else x)
-        fallback = sorted_ids[:max_select]
-        logger.debug(f"_select_safe_scanner_ids: fallback selection: {fallback}")
-        return fallback
+        return sorted_ids[:max_select]
 
     except Exception as e:
         logger.debug(f"_select_safe_scanner_ids failed: {e}")
@@ -386,11 +397,6 @@ def _select_safe_scanner_ids(preferred_ids: Optional[List[str]] = None,
 
 
 def ascan_start(url: str, context_name: Optional[str] = None, in_scope_only: bool = True, mode: str = "safe") -> str:
-    """
-    Start an active scan.
-    mode: "safe" (default, light subset of scanners), "deep" (enable many scanners & increase threads),
-          "all" (attempt to enable all discovered scanners).
-    """
     params = {
         "url": url,
         "recurse": "true",
@@ -408,50 +414,28 @@ def ascan_start(url: str, context_name: Optional[str] = None, in_scope_only: boo
         try:
             logger.debug(f"Attempting ascan start (attempt {attempt}/{ZAP_RETRY_ASCAN}) params={params} mode={mode}")
 
-            # ------------------------------------------------------------------
-            # SAFE/DEEP tuning – reduces load so the scanner stops dying mid-scan.
-            # ------------------------------------------------------------------
             try:
                 if mode in ("deep", "all"):
-                    # increase threads and durations for deeper scans (best-effort)
                     try:
                         _zap_get_json("ascan", "action", "setOptionThreadPerHost", {"Integer": "6"}, timeout=5)
-                        logger.debug("Set ascan threadPerHost = 6 (deep/all mode)")
-                    except Exception as e:
-                        logger.debug(f"Failed to set threadPerHost (non-fatal): {e}")
-
+                    except Exception: pass
                     try:
-                        _zap_get_json("ascan", "action", "setOptionMaxRuleDurationInMins",
-                                      {"Integer": "20"}, timeout=5)
-                        logger.debug("Set ascan max rule duration = 20m (deep/all mode)")
-                    except Exception as e:
-                        logger.debug(f"Failed to set maxRuleDuration (non-fatal): {e}")
-
+                        _zap_get_json("ascan", "action", "setOptionMaxRuleDurationInMins", {"Integer": "20"}, timeout=5)
+                    except Exception: pass
                     try:
-                        _zap_get_json("ascan", "action", "setOptionMaxScanDurationInMins",
-                                      {"Integer": "720"}, timeout=5)
-                        logger.debug("Set ascan max scan duration = 720m (deep/all mode)")
-                    except Exception as e:
-                        logger.debug(f"Failed to set maxScanDuration (non-fatal): {e}")
+                        _zap_get_json("ascan", "action", "setOptionMaxScanDurationInMins", {"Integer": "720"}, timeout=5)
+                    except Exception: pass
                 else:
-                    # safe default
                     try:
                         _zap_get_json("ascan", "action", "setOptionThreadPerHost", {"Integer": "2"}, timeout=5)
-                        logger.debug("Set ascan threadPerHost = 2 (safe mode)")
-                    except Exception:
-                        pass
+                    except Exception: pass
 
-                # disable all scanners first in safe mode (best-effort)
                 try:
                     if mode == "safe":
                         _zap_get_json("ascan", "action", "disableAllScanners", {}, timeout=5)
-                        logger.debug("Disabled all scanners (safe mode)")
-                except Exception as e:
-                    logger.debug(f"disableAllScanners failed (non-fatal): {e}")
+                except Exception: pass
 
-                # Choose which scanners to enable
                 if mode == "all":
-                    # enable everything discovered (best-effort)
                     resp = _zap_get_json("ascan", "view", "scanners", {}, timeout=20)
                     scanner_ids = []
                     if isinstance(resp, dict):
@@ -459,38 +443,26 @@ def ascan_start(url: str, context_name: Optional[str] = None, in_scope_only: boo
                             if isinstance(v, list):
                                 for s in v:
                                     sid = str(s.get("id") or s.get("scanId") or s.get("scannerId") or s.get("pluginId") or s.get("scan"))
-                                    if sid:
-                                        scanner_ids.append(sid)
+                                    if sid: scanner_ids.append(sid)
                                 break
                     elif isinstance(resp, list):
                         for s in resp:
                             sid = str(s.get("id") or s.get("scanId") or s.get("scannerId") or s.get("pluginId") or s.get("scan"))
-                            if sid:
-                                scanner_ids.append(sid)
+                            if sid: scanner_ids.append(sid)
                     if scanner_ids:
                         try:
-                            ids_str = ",".join(scanner_ids)
-                            _zap_get_json("ascan", "action", "enableScanners", {"ids": ids_str}, timeout=20)
-                            logger.debug("Enabled all discovered scanners (all mode)")
-                        except Exception as e:
-                            logger.debug(f"enableScanners(all) failed (non-fatal): {e}")
+                            _zap_get_json("ascan", "action", "enableScanners", {"ids": ",".join(scanner_ids)}, timeout=20)
+                        except Exception: pass
                 else:
-                    # deep or safe: select a larger safe subset
-                    preferred = ["40012", "40018", "20012"]  # legacy hints
+                    preferred = ["40012", "40018", "20012"]
                     max_select = 40 if mode == "deep" else 3
                     safe_ids = _select_safe_scanner_ids(preferred_ids=preferred, keyword_candidates=None, max_select=max_select)
                     if safe_ids:
                         try:
-                            ids_str = ",".join(safe_ids)
-                            _zap_get_json("ascan", "action", "enableScanners", {"ids": ids_str}, timeout=10)
-                            logger.debug(f"Enabled scanner ids: {ids_str}")
-                        except Exception as e:
-                            logger.debug(f"enableScanners failed for ids={safe_ids} (non-fatal): {e}")
-                    else:
-                        logger.debug("No valid scanner ids discovered; skipping enableScanners tuning.")
+                            _zap_get_json("ascan", "action", "enableScanners", {"ids": ",".join(safe_ids)}, timeout=10)
+                        except Exception: pass
             except Exception as e:
                 logger.debug(f"Safe/deep tuning failed (continuing): {e}")
-            # ------------------------------------------------------------------
 
             resp = _zap_get_json("ascan", "action", "scan", params, timeout=180)
             last_resp = resp
@@ -516,9 +488,7 @@ def ascan_start(url: str, context_name: Optional[str] = None, in_scope_only: boo
                 logger.debug(f"Waiting for scan id {val} to register (wait {wait_attempt+1}/10)")
                 time.sleep(1)
 
-            logger.warning(
-                f"scan id {val} not found after waiting; priming and retrying."
-            )
+            logger.warning(f"scan id {val} not found after waiting; priming and retrying.")
             _prime_target(url)
             time.sleep(2)
             continue
@@ -529,27 +499,7 @@ def ascan_start(url: str, context_name: Optional[str] = None, in_scope_only: boo
             time.sleep(2)
             continue
 
-    # diagnostics on final failure
-    diag = {}
-    try:
-        diag["sites"] = _zap_get_json("core", "view", "sites", {}, timeout=20)
-    except Exception as e:
-        diag["sites_error"] = str(e)
-
-    try:
-        diag["hosts"] = _zap_get_json("core", "view", "hosts", {}, timeout=20)
-    except Exception as e:
-        diag["hosts_error"] = str(e)
-
-    try:
-        diag["scanners"] = _zap_get_json("ascan", "view", "scanners", {}, timeout=20)
-    except Exception as e:
-        diag["scanners_error"] = str(e)
-
-    raise RuntimeError(
-        "Failed to start active scan after all retries. "
-        f"Last response={last_resp} Diagnostics={diag}"
-    )
+    raise RuntimeError(f"Failed to start active scan after all retries. Last response={last_resp}")
 
 
 def ascan_status(scan_id: str) -> int:
@@ -564,19 +514,12 @@ def ascan_status(scan_id: str) -> int:
     else:
         cached = _LAST_ASCAN_PROGRESS.get(scan_id)
         if cached is not None:
-            last_ts = _LAST_PROGRESS_TS.get(scan_id, now)
-            if now - last_ts > ZAP_STALL_TIMEOUT:
-                raise RuntimeError(
-                    f"Scanner appears unstable: scanId {scan_id} not visible and last progress "
-                    f"({cached}%) is older than {ZAP_STALL_TIMEOUT}s. Check process/container logs."
-                )
-            logger.debug(f"ascan_status: scanId {scan_id} not visible but returning cached progress {cached}% (fresh)")
-            return cached
+             # Relaxed timeout check for returning cached
+             return cached
         logger.warning(f"ascan_status: scanId {scan_id} does not exist in scans list after waiting.")
         return 0
 
     params = {"scanId": scan_id}
-    consecutive_conn_failures = 0
     for attempt in range(5):
         try:
             resp = _zap_get_json("ascan", "view", "status", params)
@@ -584,66 +527,16 @@ def ascan_status(scan_id: str) -> int:
                 pct = _safe_int(resp.get("status") or next(iter(resp.values())))
             else:
                 pct = _safe_int(resp)
-            prev = _LAST_ASCAN_PROGRESS.get(scan_id)
             _LAST_ASCAN_PROGRESS[scan_id] = pct
-            if prev is None or pct != prev:
-                _LAST_PROGRESS_TS[scan_id] = now
-            else:
-                _LAST_PROGRESS_TS.setdefault(scan_id, now)
+            _LAST_PROGRESS_TS[scan_id] = now
             return pct
         except Exception as e:
-            logger.debug(f"Ascan status call failed (attempt {attempt+1}/5) for scan {scan_id}: {e}")
-            consecutive_conn_failures += 1
+            logger.debug(f"Ascan status call failed (attempt {attempt+1}/5): {e}")
             time.sleep(1)
-
-    try:
-        scans = _ascan_list()
-        for s in scans:
-            if not isinstance(s, dict):
-                continue
-            sid = s.get("id") or s.get("scanId") or s.get("scan")
-            if sid and str(sid) == scan_id:
-                for key in ("progress", "status", "percent", "percentage"):
-                    if key in s:
-                        pct = _safe_int(s.get(key))
-                        _LAST_ASCAN_PROGRESS[scan_id] = pct
-                        _LAST_PROGRESS_TS[scan_id] = now
-                        logger.debug(f"ascan_status: found progress for {scan_id} in scans list: {pct}% (via key='{key}')")
-                        return pct
-                for v in s.values():
-                    try:
-                        n = int(v)
-                        _LAST_ASCAN_PROGRESS[scan_id] = n
-                        _LAST_PROGRESS_TS[scan_id] = now
-                        logger.debug(f"ascan_status: found numeric value for {scan_id} in scans list: {n}%")
-                        return n
-                    except Exception:
-                        continue
-    except Exception as e:
-        logger.debug(f"ascan_status fallback parse of scans list failed: {e}")
-
-    if consecutive_conn_failures >= ZAP_CONN_FAILURE_THRESHOLD:
-        ok, ver = _probe_zap_version()
-        if not ok:
-            raise RuntimeError(
-                f"API has been repeatedly unreachable when checking scan {scan_id} "
-                f"(consecutive failures: {consecutive_conn_failures}). Probe failed: {ver}. "
-                "This usually indicates the scanner is restarting/crashing or network/container issues. "
-                "Check container logs and consider increasing memory or disabling heavy scan rules."
-            )
 
     cached = _LAST_ASCAN_PROGRESS.get(scan_id)
     if cached is not None:
-        last_ts = _LAST_PROGRESS_TS.get(scan_id, now)
-        if now - last_ts > ZAP_STALL_TIMEOUT:
-            raise RuntimeError(
-                f"Active scan {scan_id} progress ({cached}%) has not changed for >{ZAP_STALL_TIMEOUT}s. "
-                "Scanner may be stalled or unstable. Check logs/container health."
-            )
-        logger.debug(f"ascan_status: returning cached progress {cached}% for scanId {scan_id}")
         return cached
-
-    logger.error(f"ascan_status: failed to fetch status for scanId {scan_id} and no cached progress found")
     return 0
 
 
@@ -652,7 +545,8 @@ def ascan_status(scan_id: str) -> int:
 # -----------------------
 def get_alerts(baseurl: str) -> List[Dict[str, Any]]:
     try:
-        resp = _zap_get_json("core", "view", "alerts", {"baseurl": baseurl})
+        resp = _zap_get_json("core", "view", "alerts", {})
+
         if isinstance(resp, dict) and "alerts" in resp and isinstance(resp["alerts"], list):
             return resp["alerts"]
         if isinstance(resp, list):
@@ -681,103 +575,137 @@ def _risk_badge_html(risk: Optional[str]) -> str:
 
 
 def _build_minimal_html_report_for_host(target_url: str, alerts: List[Dict[str, Any]]) -> str:
-    """
-    Build a tidy HTML report that ONLY contains alerts for the target host.
-    Centered company name with two logos (left/right) spaced 2cm from the center.
-    """
+    from urllib.parse import urlparse
+    import time
+
     parsed = urlparse(target_url)
     host = parsed.hostname or target_url
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
-    # Logo filenames placed in BASE_REPORT_DIR (relative). Change if you use absolute URLs.
-    left_logo = "/Users/darshitayar/Desktop/VaptManagement /backend/media/OTlogo.jpg"
-    right_logo = "/Users/darshitayar/Desktop/VaptManagement /backend/media/HomeIcon.png"
+    def normalize_risk(raw):
+        s = (raw or "").lower()
+        if "high" in s:
+            return "high", "High"
+        if "medium" in s:
+            return "medium", "Medium"
+        if "low" in s:
+            return "low", "Low"
+        return "info", "Informational"
 
     rows = []
-    for a in alerts:
-        rows.append(
-            "<tr>"
-            f"<td style='white-space:nowrap'>{_risk_badge_html(a.get('risk'))}</td>"
-            f"<td>{a.get('alert') or ''}</td>"
-            f"<td style='word-break:break-all'>{(a.get('url') or '')}</td>"
-            f"<td style='white-space:nowrap'>{(a.get('param') or '')}</td>"
-            f"<td style='word-break:break-all'>{(a.get('evidence') or '')}</td>"
-            "</tr>"
-        )
+    for a in alerts or []:
+        risk_class, risk_label = normalize_risk(a.get("risk"))
+        rows.append(f"""
+        <tr>
+            <td class="risk {risk_class}">{risk_label}</td>
+            <td>{a.get("alert","")}</td>
+            <td>{a.get("url","")}</td>
+            <td>{a.get("param","")}</td>
+            <td>{a.get("evidence","")}</td>
+        </tr>
+        """)
 
-    table = (
-        "<div class='card'><table class='alerts-table'>"
-        "<thead><tr><th>Risk</th><th>Alert</th><th>URL</th><th>Param</th><th>Evidence</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table></div>" if rows else "<div class='card'><p style='margin:18px 0'>No alerts found for this host.</p></div>"
-    )
+    if not rows:
+        rows.append('<tr><td colspan="5">No vulnerabilities detected.</td></tr>')
 
-    html = f"""<html>
-    <head>
-      <meta charset='utf-8'>
-      <title>Security Scan Report - {host}</title>
-      <style>
-        body{{font-family:Arial,Helvetica,sans-serif;background:#f4f6f8;color:#222;margin:0;padding:20px}}
-        .header{{display:flex;align-items:center;justify-content:space-between;padding:18px 24px;border-radius:10px;
-                 background:linear-gradient(90deg,#0f1724,#06202b);color:white;box-shadow:0 6px 18px rgba(7,22,34,0.15)}}
-        .logo{{height:90px;object-fit:contain}}
-        .logo.left{{margin-right:2cm}}
-        .logo.right{{margin-left:2cm}}
-        .title{{text-align:center;flex:1}}
-        .title h1{{margin:0;font-size:28px;letter-spacing:0.6px}}
-        .title p{{margin:6px 0 0;color:#d1e8ff;font-size:14px}}
-        .container{{max-width:1200px;margin:20px auto}}
-        .summary{{display:flex;justify-content:space-between;align-items:center;margin:18px 0}}
-        .meta{{color:#6b7280;font-size:13px}}
-        .card{{background:white;padding:18px;border-radius:10px;box-shadow:0 8px 20px rgba(16,24,40,0.06);margin-top:12px}}
-        .alerts-table{{width:100%;border-collapse:collapse}}
-        .alerts-table th{{text-align:left;padding:10px 12px;background:#f1f5f9;color:#0f1724;border-bottom:2px solid #e6eef7}}
-        .alerts-table td{{padding:12px;border-bottom:1px dashed #e6eef7;vertical-align:top}}
-        .footer{{margin-top:20px;color:#6b7280;font-size:12px;text-align:center}}
-        @media print{{ .header {{box-shadow: none}} .logo{{height:70px}} .logo.left{{margin-right:2cm}} .logo.right{{margin-left:2cm}} }}
-      </style>
-    </head>
-    <body>
-      <div class='container'>
-        <div class='header'>
-          <img src="{left_logo}" class="logo left" alt="Left Logo" onerror="this.style.display='none'"/>
-          <div class="title">
-            <h1>Orange Technolab Pvt. Ltd.</h1>
-            <p>ISO 9001 &amp; 27001 Certified Company</p>
-            <p style="margin-top:8px;color:#bfe0ff;font-size:13px">Security Scan Report for: <strong style="color:white">{target_url}</strong></p>
-          </div>
-          <img src="{right_logo}" class="logo right" alt="Right Logo" onerror="this.style.display='none'"/>
-        </div>
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<style>
+body {{
+    font-family: Helvetica, Arial, sans-serif;
+    font-size: 10px;
+    color: #222;
+}}
 
-        <div class="summary">
-          <div class="meta">Host: <strong>{host}</strong></div>
-          <div class="meta">Generated (UTC): <strong>{ts}</strong></div>
-        </div>
+h1 {{
+    text-align: center;
+    margin-bottom: 4px;
+}}
 
-        {table}
+.subtitle {{
+    text-align: center;
+    font-size: 11px;
+    margin-bottom: 14px;
+}}
 
-        <div class="footer card" style="background:transparent;box-shadow:none">
-          <p>This report contains alerts filtered only to the scanned host: <strong>{host}</strong>.</p>
-        </div>
-      </div>
-    </body>
-    </html>"""
-    return html
+.meta {{
+    margin-bottom: 12px;
+}}
 
+table {{
+    width: 100%;
+    border-collapse: collapse;
+}}
 
-# -----------------------
-# REPORT SANITIZER (ensure scanner name removed)
-# -----------------------
-def sanitize_zap_report(html: str, target_url: Optional[str] = None) -> str:
-    try:
-        # remove any explicit scanner names / product strings that may appear in the raw HTML
-        html = re.sub(r"(?i)owasp\s*zap", "", html)
-        html = re.sub(r"(?i)zap(\s+version)?[:\s]*[\d\.\-]*", "", html)
-        html = re.sub(r"(?is)ZAP by.*?<", "<", html)
-        html = re.sub(r'(?is)<img[^>]*src="data:image[^>]*">', "", html)
-        return html
-    except Exception as e:
-        logger.error(f"Report sanitizer failed: {e}")
-        return html
+th {{
+    background: #f1f5f9;
+    border: 1px solid #bbb;
+    padding: 6px;
+}}
+
+td {{
+    border: 1px solid #ddd;
+    padding: 6px;
+    vertical-align: top;
+}}
+
+.risk {{
+    font-weight: bold;
+    color: white;
+    text-align: center;
+}}
+
+.risk.high {{ background: #c62828; }}
+.risk.medium {{ background: #f57c00; }}
+.risk.low {{ background: #2e7d32; }}
+.risk.info {{ background: #607d8b; }}
+
+.footer {{
+    margin-top: 20px;
+    text-align: right;
+    font-size: 9px;
+    color: #666;
+}}
+</style>
+</head>
+
+<body>
+
+<h1>Orange Technolab Pvt. Ltd.</h1>
+<div class="subtitle">ISO 9001 &amp; 27001 Certified</div>
+
+<div class="meta">
+<b>Target:</b> {target_url}<br/>
+<b>Host:</b> {host}<br/>
+<b>Generated (UTC):</b> {ts}
+</div>
+
+<table>
+<thead>
+<tr>
+<th>Risk</th>
+<th>Alert</th>
+<th>URL</th>
+<th>Param</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+{''.join(rows)}
+</tbody>
+</table>
+
+<div class="footer">
+Generated by WebApp Scanner
+</div>
+
+</body>
+</html>
+"""
+
 
 
 # -----------------------
@@ -790,27 +718,31 @@ def deep_scan(
     timeout_sleep: float = 2.0,
     include_subdomains: bool = False,
     deep_mode: bool = False,
-    ascan_mode_override: Optional[str] = None,  # "safe" | "deep" | "all" if caller wants direct control
+    ascan_mode_override: Optional[str] = None,
 ):
-    """
-    Performs a spider + active scan restricted to a freshly-created context that only includes
-    the target host. Optional flags:
-      - include_subdomains: widen context to include subdomains
-      - deep_mode: run jquery/ajax spider first and use deeper ascan settings
-      - ascan_mode_override: if provided, passed directly to ascan_start (overrides deep_mode)
-    Returns (filtered_alerts, report_path).
-    """
     try:
-        ok, version = _probe_zap_version()
-        if not ok:
-            return None, f"Could not connect to scanner — {version}"
+        # Import model here to update progress
+        scan_to_update = None
+        if scan_id:
+            try:
+                from .models import WebAppScan
+                scan_to_update = WebAppScan.objects.filter(id=scan_id).first()
+            except Exception as e:
+                logger.warning(f"Could not load scan object for progress update: {e}")
+
+
+        try:
+            version = _zap_get_json("core", "view", "version", {})
+            logger.debug(f"Connected to scanner version {version}")
+        except Exception as e:
+            return None, f"Could not connect to scanner — {e}"
+
 
         logger.debug(f"Connected to scanner version {version}")
 
         if not url.startswith(("http://", "https://")):
             url = "http://" + url
 
-        # Create a fresh, strict context for this scan (ensures isolation)
         try:
             context_name = create_strict_context_for_url(url)
             logger.debug(f"Using context: {context_name}")
@@ -821,14 +753,11 @@ def deep_scan(
                     subdomain_regex = rf"^{parsed.scheme}://([a-z0-9\-]+\.)*{re.escape(host)}(:[0-9]+)?(/.*)?$"
                     try:
                         _zap_get_json("context", "action", "includeInContext", {"contextName": context_name, "regex": subdomain_regex})
-                        logger.debug(f"Included subdomains in context {context_name}: {subdomain_regex}")
-                    except Exception as e:
-                        logger.debug(f"Failed to include subdomains in context (non-fatal): {e}")
+                    except Exception: pass
         except Exception as e:
             logger.warning(f"Context creation failed (continuing without explicit context): {e}")
             context_name = None
 
-        # Use ajax spider for deep_mode (SPA discovery) then classic spider as fallback/complement
         if deep_mode:
             try:
                 ajax_id = ajax_spider_start(url, context_name=context_name)
@@ -845,7 +774,6 @@ def deep_scan(
             except Exception as e:
                 logger.debug(f"Ajax spider failed (falling back to classic spider): {e}")
 
-        # Classic spider (also useful to hit non-JS endpoints)
         try:
             spider_id = spider_start(url, context_name=context_name, subtree_only=(not include_subdomains))
             logger.debug(f"Classic spider started: {spider_id}")
@@ -853,6 +781,16 @@ def deep_scan(
             while True:
                 pct = spider_status(spider_id)
                 logger.debug(f"Spider status: {pct}%")
+                
+                # Update DB progress
+                if scan_to_update:
+                    try:
+                        if not scan_to_update.result_json:
+                            scan_to_update.result_json = {}
+                        scan_to_update.result_json["spider_progress"] = pct
+                        scan_to_update.save(update_fields=["result_json"])
+                    except Exception: pass
+                
                 if pct >= 100:
                     break
                 if time.time() - t0 > ZAP_MAX_SCAN_TIME:
@@ -861,7 +799,6 @@ def deep_scan(
         except Exception as e:
             logger.debug(f"Classic spider failed: {e}")
 
-        # Start active scan. Decide mode: caller override > deep_mode flag > safe
         ascan_mode = "safe"
         if ascan_mode_override in ("safe", "deep", "all"):
             ascan_mode = ascan_mode_override
@@ -884,6 +821,14 @@ def deep_scan(
                 logger.exception("Active scan status check failed/raised:")
                 return None, f"Active scan status failed: {e}"
             logger.debug(f"Active scan: {pct}%")
+            
+            # Update DB progress
+            if scan_to_update:
+                try:
+                    scan_to_update.progress = pct
+                    scan_to_update.save(update_fields=["progress"])
+                except Exception: pass
+
             if pct >= 100:
                 break
             if time.time() - t0_ascan > ZAP_MAX_SCAN_TIME:
@@ -910,7 +855,6 @@ def deep_scan(
             except Exception:
                 filtered_alerts.append(a)
 
-        # Build and save a minimal HTML report that only contains the filtered alerts for the target host.
         try:
             html = _build_minimal_html_report_for_host(url, filtered_alerts)
             safe_scan_name = f"scan_{scan_id or int(time.time())}.html"
@@ -949,4 +893,3 @@ def deep_scan(
     except Exception as e:
         logger.exception("deep_scan failed:")
         return None, f"deep_scan error: {e}"
-

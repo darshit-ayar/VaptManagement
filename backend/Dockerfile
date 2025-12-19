@@ -1,14 +1,29 @@
-FROM python:3.12-slim
+FROM python:3.12
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
+# Install system dependencies FIRST
+# We need build-base, pkgconfig, and cairo/pango for compiling pycairo/xhtml2pdf
+RUN apk add --no-cache \
+    build-base \
+    python3-dev \
+    pkgconfig \
+    cairo-dev \
+    pango-dev \
+    gdk-pixbuf-dev \
+    nmap \
+    libffi-dev \
+    musl-dev \
+    jpeg-dev \
+    zlib-dev \
+    linux-headers \
+    curl
+
 COPY requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/requirements.txt
-
-RUN apt-get update && apt-get install -y nmap
 
 COPY backend /app
 

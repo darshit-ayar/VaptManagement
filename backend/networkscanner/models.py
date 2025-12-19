@@ -3,7 +3,8 @@ from django.conf import settings
 from django.utils import timezone
 
 
-class DomainScan(models.Model):
+
+class NetworkScan(models.Model):
     """Stores each scan session (CIDR/IP/domain) with status and progress."""
     STATUS_PENDING = "pending"
     STATUS_RUNNING = "running"
@@ -46,7 +47,7 @@ class DomainScan(models.Model):
 
 class HostResult(models.Model):
     """Normalized per-host entry (one row per discovered host)."""
-    domain_scan = models.ForeignKey(DomainScan, null=True, blank=True, on_delete=models.CASCADE, related_name="host_results")
+    network_scan = models.ForeignKey(NetworkScan, null=True, blank=True, on_delete=models.CASCADE, related_name="host_results")
     host = models.CharField(max_length=255)
     ip = models.GenericIPAddressField(null=True, blank=True)
     ports = models.JSONField(default=list, blank=True)  # list of {port,protocol,state,name,product}

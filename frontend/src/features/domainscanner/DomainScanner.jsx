@@ -18,7 +18,10 @@ const DomainScanner = () => {
 
   const fetchHistory = async () => {
     try {
-      const res = await axios.get("http://127.0.0.1:8000/api/domainscanner/past/");
+      const token = localStorage.getItem("access");
+      const res = await axios.get("http://127.0.0.1:8000/api/domainscanner/past/", {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
       setHistory(res.data);
     } catch (err) {
       console.error("Error fetching history:", err);
@@ -36,7 +39,11 @@ const DomainScanner = () => {
     setLoading(true);
     setResult(null);
     try {
-      const res = await axios.post("http://127.0.0.1:8000/api/domainscanner/scan/", { domain });
+      const token = localStorage.getItem("access");
+      const res = await axios.post("http://127.0.0.1:8000/api/domainscanner/scan/",
+        { domain },
+        { headers: { "Authorization": `Bearer ${token}` } }
+      );
       setResult(res.data);
       fetchHistory();
     } catch (error) {
@@ -47,10 +54,14 @@ const DomainScanner = () => {
 
   const handleDownload = async (domainName) => {
     try {
+      const token = localStorage.getItem("access");
       const res = await axios.post(
         "http://127.0.0.1:8000/api/domainscanner/scan/",
         { domain: domainName, download_pdf: true },
-        { responseType: "blob" }
+        {
+          responseType: "blob",
+          headers: { "Authorization": `Bearer ${token}` }
+        }
       );
       const url = window.URL.createObjectURL(new Blob([res.data]));
       const link = document.createElement("a");
@@ -92,7 +103,7 @@ const DomainScanner = () => {
 
       {/* --- Past Scans History --- */}
       <div className="past-scans-container">
-            <h3 className="history-title">Scan History</h3>
+        <h3 className="history-title">Scan History</h3>
         {visibleHistory.length === 0 ? (
           <p>No past scans available.</p>
         ) : (
@@ -147,4 +158,3 @@ const DomainScanner = () => {
 };
 
 export default DomainScanner;
-  

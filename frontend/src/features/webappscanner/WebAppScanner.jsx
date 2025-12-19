@@ -91,8 +91,12 @@ const WebAppScanner = () => {
 
     pollRef.current = setInterval(async () => {
       try {
+        const token = localStorage.getItem("access");
         const res = await fetch(`${API_BASE}/status/${id}/`, {
-          headers: { Accept: "application/json" },
+          headers: {
+            Accept: "application/json",
+            "Authorization": `Bearer ${token}`
+          },
           credentials: "include",
         });
         const safe = await safeJsonResponse(res);
@@ -147,7 +151,13 @@ const WebAppScanner = () => {
   // ---------- History ----------
   const refreshHistory = async () => {
     try {
-      const res = await fetch(`${API_BASE}/history/`, { headers: { Accept: "application/json" } });
+      const token = localStorage.getItem("access");
+      const res = await fetch(`${API_BASE}/history/`, {
+        headers: {
+          Accept: "application/json",
+          "Authorization": `Bearer ${token}`
+        }
+      });
       const safe = await safeJsonResponse(res);
       if (!safe.ok) {
         console.error("[History] bad response:", safe.status, safe.raw);
@@ -214,9 +224,14 @@ const WebAppScanner = () => {
     setProgress({ open_url: 0, spider: 0, active_scan: 0 });
 
     try {
+      const token = localStorage.getItem("access");
       const res = await fetch(`${API_BASE}/scan/`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Authorization": `Bearer ${token}`
+        },
         body: JSON.stringify({ target: full }),
         credentials: "include",
       });
@@ -244,10 +259,30 @@ const WebAppScanner = () => {
   };
 
   // ---------- Download ----------
-  const handleDownload = () => {
+  const handleDownload = async () => {
     const id = scanId;
     if (id) {
-      window.open(`${API_BASE}/download-pdf/${id}/`, "_blank");
+      try {
+        const token = localStorage.getItem("access");
+        const res = await fetch(`${API_BASE}/download-pdf/${id}/`, {
+          headers: {
+            "Authorization": `Bearer ${token}`
+          }
+        });
+        if (!res.ok) throw new Error("Download failed");
+        const blob = await res.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `webapp_scan_${id}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        window.URL.revokeObjectURL(url);
+      } catch (err) {
+        console.error("Download error:", err);
+        setMessage("Failed to download PDF");
+      }
     }
   };
 
@@ -332,68 +367,68 @@ const WebAppScanner = () => {
       <h4 className="title-nameee">Webapp Scanner</h4>
 
       <form onSubmit={handleSubmit}>
-  <div className="form-row">
-    <label className="url">Target URL:</label>
+        <div className="form-row">
+          <label className="url">Target URL:</label>
 
-    <div
-      style={{
-        display: "flex",
-        alignItems: "center",
-        width: "100%",
-        gap: 8,
-      }}
-    >
-      {/* 20% width */}
-      <select
-        style={{
-          flex: "0 0 10%",
-        }}
-        value={protocol}
-        onChange={handleProtocolChange}
-        aria-label="Protocol selector"
-      >
-        <option value="http://">http://</option>
-        <option value="https://">https://</option>
-      </select>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              width: "100%",
+              gap: 8,
+            }}
+          >
+            {/* 20% width */}
+            <select
+              style={{
+                flex: "0 0 10%",
+              }}
+              value={protocol}
+              onChange={handleProtocolChange}
+              aria-label="Protocol selector"
+            >
+              <option value="http://">http://</option>
+              <option value="https://">https://</option>
+            </select>
 
-      {/* 80% width */}
-      <input
-        style={{
-          flex: "0 0 86.5%",
-        }}
-        type="text"
-        value={targetUrl}
-        onChange={handleTargetChange}
-        placeholder="example.com or localhost:8000/path"
-        aria-label="Target host and path"
-      />
-    </div>
-  </div>
+            {/* 80% width */}
+            <input
+              style={{
+                flex: "0 0 86.5%",
+              }}
+              type="text"
+              value={targetUrl}
+              onChange={handleTargetChange}
+              placeholder="example.com or localhost:8000/path"
+              aria-label="Target host and path"
+            />
+          </div>
+        </div>
 
-  <div className="form-row" style={{ display: "flex", gap: 8 }}>
-    <button type="submit" disabled={loading}>
-      {loading ? "Scanning..." : "Start Scan"}
-    </button>
+        <div className="form-row" style={{ display: "flex", gap: 8 }}>
+          <button type="submit" disabled={loading}>
+            {loading ? "Scanning..." : "Start Scan"}
+          </button>
 
-    <button
-      type="button"
-      onClick={handleDownload}
-      disabled={!results.length}
-    >
-      Download PDF
-    </button>
+          <button
+            type="button"
+            onClick={handleDownload}
+            disabled={!results.length}
+          >
+            Download PDF
+          </button>
 
-    {loading && (
-      <button
-        type="button"
-        onClick={handleStop}
-        style={{ backgroundColor: "red", color: "#fff" }}
-      >
-        Stop Scan
-      </button>
-    )}
-  </div>
-</form>
+          {loading && (
+            <button
+              type="button"
+              onClick={handleStop}
+              style={{ backgroundColor: "red", color: "#fff" }}
+            >
+              Stop Scan
+            </button>
+          )}
+        </div>
+      </form>
 
 
       {loading && (

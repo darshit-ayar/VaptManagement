@@ -12,6 +12,9 @@ from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, 
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 
 from .models import APIScan
 from .serializers import APIScanSerializer
@@ -107,7 +110,7 @@ def _run_scan_thread(scan_id: int, target: str):
                 try:
                     status = int(zap.ascan.status(ascan_id))
                 except Exception:
-                    status = 0
+                        status = 0
                 _update_progress(scan, "active_scan", f"{status}%")
                 if status >= 100:
                     break
@@ -189,6 +192,7 @@ def _run_scan_thread(scan_id: int, target: str):
 
 
 @api_view(["POST"])
+@permission_classes([IsAuthenticated])
 def start_api_scan(request):
     """
     POST { "target": "https://api.example.com", "name": "optional name" }
@@ -199,7 +203,12 @@ def start_api_scan(request):
     if not target:
         return Response({"error": "target is required"}, status=400)
 
-    scan = APIScan.objects.create(target=target, name=name, status="pending")
+    scan = APIScan.objects.create(
+        user=request.user,
+        target=target,
+        name=name,
+        status="pending"
+    )
     # launch background thread
     t = threading.Thread(target=_run_scan_thread, args=(scan.id, target), daemon=True)
     t.start()
@@ -208,9 +217,10 @@ def start_api_scan(request):
 
 
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def scan_status(request, scan_id):
     try:
-        scan = APIScan.objects.get(id=scan_id)
+        scan = APIScan.objects.get(id=scan_id, user=request.user)
     except APIScan.DoesNotExist:
         return Response({"error": "not found"}, status=404)
     data = {
@@ -225,20 +235,28 @@ def scan_status(request, scan_id):
 
 
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def scan_results(request, scan_id):
     try:
-        scan = APIScan.objects.get(id=scan_id)
+        scan = APIScan.objects.get(id=scan_id, user=request.user)
     except APIScan.DoesNotExist:
         return Response({"error": "not found"}, status=404)
     return Response({"scan_id": str(scan.id), "results": scan.results, "created_at": scan.created_at, "finished_at": scan.finished_at})
 
 
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+
 @api_view(["GET"])
+@permission_classes([IsAuthenticated])
 def past_scans(request):
     """
     Returns list of past finished scans, newest first.
     """
-    scans = APIScan.objects.filter(status="finished").order_by("-created_at")
+    if request.user.is_authenticated:
+        scans = APIScan.objects.filter(status="finished", user=request.user).order_by("-created_at")
+    else:
+        scans = APIScan.objects.none()
     serializer = APIScanSerializer(scans, many=True)
     return Response(serializer.data)
 

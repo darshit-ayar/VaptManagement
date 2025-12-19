@@ -56,3 +56,5 @@ dnspython==2.7.0
 python-whois==0.8.0
 gunicorn==21.2.0
 python-nmap
+whitenoise
+xhtml2pdf

@@ -1117,3 +1117,60 @@ VaptManagement/
    • zap_persist/scripts/scripts/standalone/OAST Get Interactsh Payloads.js
    • zap_persist/scripts/templates/extender/OAST Request Handler.js
 
+- [2025-12-19 16:51:23] Committing changes:
+   • backend/Dockerfile
+   • backend/apiscanner/admin.py
+   • backend/apiscanner/migrations/0001_initial.py
+   • backend/apiscanner/migrations/0002_apiscan_name_alter_apiscan_error_alter_apiscan_id_and_more.py
+   • backend/apiscanner/migrations/0002_apiscan_user.py
+   • backend/apiscanner/models.py
+   • backend/apiscanner/views.py
+   • backend/debug_zap_obj.py
+   • backend/domainscanner/admin.py
+   • backend/domainscanner/migrations/0001_initial.py
+   • backend/domainscanner/migrations/0002_remove_domainscan_headers_domainscan_results_and_more.py
+   • backend/domainscanner/migrations/0003_alter_domainscan_options_domainscan_base_url_and_more.py
+   • backend/domainscanner/views.py
+   • backend/entrypoint.sh
+   • backend/networkscanner/admin.py
+   • backend/networkscanner/migrations/0001_initial.py
+   • backend/networkscanner/migrations/0002_networkscan_url_alter_networkscan_ip_and_more.py
+   • backend/networkscanner/migrations/0002_rename_domainscan_networkscan_and_more.py
+   • backend/networkscanner/migrations/0003_domainscan_delete_networkscan.py
+   • backend/networkscanner/migrations/0004_hostresult_alter_domainscan_options_and_more.py
+   • backend/networkscanner/migrations/0005_domainscan_error_message_domainscan_progress_and_more.py
+   • backend/networkscanner/migrations/0006_hostresult_domain_scan.py
+   • backend/networkscanner/models.py
+   • backend/networkscanner/serializers.py
+   • backend/networkscanner/views.py
+   • backend/requirements.txt
+   • backend/security/migrations/0001_initial.py
+   • backend/security/migrations/0002_diagnosishistory_delete_searchhistory.py
+   • backend/security/migrations/0003_mentalassessment.py
+   • backend/security/migrations/0004_scanhistory.py
+   • backend/security/migrations/0005_passwordentry.py
+   • backend/sslscanner/admin.py
+   • backend/sslscanner/migrations/0001_initial.py
+   • backend/sslscanner/migrations/0002_sslscan_result_json_alter_sslscan_pdf_report.py
+   • backend/sslscanner/views.py
+   • backend/test_zap_debug.py
+   • backend/vaptmanagement/settings.py
+   • backend/webappscanner/admin.py
+   • backend/webappscanner/migrations/0001_initial.py
+   • backend/webappscanner/migrations/0002_webappscan_alter_scanresult_options_and_more.py
+   • backend/webappscanner/migrations/0002_webappscan_user.py
+   • backend/webappscanner/migrations/0003_alter_webappscan_html_report_path_scanalert_and_more.py
+   • backend/webappscanner/models.py
+   • backend/webappscanner/views.py
+   • backend/webappscanner/zap_utils.py
+   • docker-compose.yml
+   • frontend/src/features/apiscanner/ApiScanner.jsx
+   • frontend/src/features/cyber/CyberSection.js
+   • frontend/src/features/cyber/cyberService.js
+   • frontend/src/features/domainscanner/DomainScanner.jsx
+   • frontend/src/features/networkscanner/NetworkScanner.jsx
+   • frontend/src/features/sslscanner/SSLScanner.jsx
+   • frontend/src/features/webappscanner/WebAppScanner.jsx
+   • nmap
+   • requirements.txt
+

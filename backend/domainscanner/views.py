@@ -21,6 +21,10 @@ from .models import DomainScan
 
 logger = logging.getLogger(__name__)
 
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
 
 def _normalize_domain(raw_domain: str):
     parsed = urlparse(raw_domain if "://" in raw_domain else f"http://{raw_domain}")
@@ -30,18 +34,15 @@ def _normalize_domain(raw_domain: str):
     return scheme, domain, base_url
 
 
-@csrf_exempt
-@require_http_methods(["POST"])
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
 def scan_domain(request):
     """
     POST /api/domainscanner/scan/
     Body JSON: { "domain": "example.com", "download_pdf": true|false }
     Always saves a DomainScan row; returns JSON or PDF.
     """
-    try:
-        data = json.loads(request.body.decode("utf-8"))
-    except Exception:
-        return JsonResponse({"error": "invalid json"}, status=400)
+    data = request.data
 
     raw_domain = data.get("domain")
     if not raw_domain:
@@ -49,9 +50,8 @@ def scan_domain(request):
 
     scheme, domain, base_url = _normalize_domain(raw_domain)
 
-    # create DB row immediately (so even failures have a record)
     scan_obj = DomainScan.objects.create(
-        user=request.user if getattr(request, "user", None) and request.user.is_authenticated else None,
+        user=request.user,
         domain=domain,
         scheme=scheme,
         base_url=base_url,
@@ -242,52 +242,48 @@ def scan_domain(request):
     return JsonResponse({"scan_id": scan_obj.id, "result": result})
 
 
-@require_GET
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def past_scans(request):
     """
     GET /api/domainscanner/past/
     Returns latest scans (up to 50)
     """
-    try:
-        scans = DomainScan.objects.all().order_by("-created_at")[:50]
-        data = [
-            {
-                "id": s.id,
-                "domain": s.domain,
-                "ip": s.ip,
-                "status_code": s.status_code,
-                "status": s.status,
-                "created_at": s.created_at.isoformat() if s.created_at else None,
-                "results": s.results,
-            } for s in scans
-        ]
-        return JsonResponse(data, safe=False)
-    except Exception as e:
-        logger.exception("past_scans failed")
-        return JsonResponse({"error": str(e)}, status=500)
-
-
-@require_GET
-def get_scan(request, scan_id):
-    try:
-        s = get_object_or_404(DomainScan, id=scan_id)
-        return JsonResponse({
+    scans = DomainScan.objects.filter(user=request.user).order_by("-created_at")[:50]
+    data = [
+        {
             "id": s.id,
             "domain": s.domain,
             "ip": s.ip,
-            "status_code": s.status_code,
             "status": s.status,
-            "created_at": s.created_at.isoformat() if s.created_at else None,
-            "results": s.results,
-            "error_message": s.error_message,
-        })
-    except Exception as e:
-        return JsonResponse({"error": str(e)}, status=500)
+            "status_code": s.status_code,
+            "created_at": s.created_at,
+        }
+        for s in scans
+    ]
+    return Response(data)
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def get_scan(request, scan_id):
+    s = get_object_or_404(DomainScan, id=scan_id, user=request.user)
+    return Response({
+        "id": s.id,
+        "domain": s.domain,
+        "ip": s.ip,
+        "status": s.status,
+        "status_code": s.status_code,
+        "results": s.results,
+        "created_at": s.created_at,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def download_scan_json(request, scan_id):
-    s = get_object_or_404(DomainScan, id=scan_id)
+    s = get_object_or_404(DomainScan, id=scan_id, user=request.user)
     payload = {
         "id": s.id,
         "domain": s.domain,
@@ -302,9 +298,10 @@ def download_scan_json(request, scan_id):
     return resp
 
 
-@require_GET
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def download_scan_pdf(request, scan_id):
-    s = get_object_or_404(DomainScan, id=scan_id)
+    s = get_object_or_404(DomainScan, id=scan_id, user=request.user)
     # create a tiny PDF containing scan metadata + headers (reuse approach from scan_domain)
     try:
         buffer = io.BytesIO()

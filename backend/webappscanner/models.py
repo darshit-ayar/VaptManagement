@@ -1,4 +1,5 @@
 from django.db import models
+from django.conf import settings
 
 class WebAppScan(models.Model):
     STATUS_CHOICES = (
@@ -8,6 +9,8 @@ class WebAppScan(models.Model):
         ("error", "Error"),
     )
 
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="webapp_scans")
     target_url = models.CharField(max_length=500)
     started_at = models.DateTimeField(auto_now_add=True)
     finished_at = models.DateTimeField(null=True, blank=True)
