@@ -1,9 +1,5 @@
-🛡️ VAPT Management Platform
+## 🛡️ VAPT Management Platform
 
-![Docker](https://img.shields.io/badge/docker-ready-blue.svg)
-![React](https://img.shields.io/badge/frontend-React-61DAFB.svg)
-![Django](https://img.shields.io/badge/backend-Django-092E20.svg)
-![Security](https://img.shields.io/badge/security-OWASP%20ZAP%20%7C%20Nmap-red.svg)
 
 **A comprehensive, automated Vulnerability Assessment and Penetration Testing (VAPT) orchestration platform.** 
 
@@ -11,7 +7,7 @@ This system provides a unified dashboard to manage, schedule, and execute securi
 
 ---
 
-## 🚀 Key Features
+# 🚀 Key Features
 
 ### 🔍 Multi-Vector Scanning Engines
 - **Network Scanner**: Leveraging **Nmap** for high-speed port discovery, service enumeration, and OS fingerprinting.
@@ -78,27 +74,13 @@ The platform is fully containerized using Docker, ensuring a consistent environm
 
 ### Quick Start
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/DarshitA167/VaptManagement.git
-   cd VaptManagement
-   ```
-
-2. **Configure Environment**
-   Create a `.env` file in the root directory (or use the provided example):
-   ```env
-   SECRET_KEY=your_production_secret_key
-   DEBUG=False
-   # Add other API keys as needed (e.g., Google AI)
-   ```
-
-3. **Build and Run**
+1. **Build and Run**
    Launch the entire stack with Docker Compose:
    ```bash
    docker-compose up --build -d
    ```
 
-4. **Access the Platform**
+2. **Access the Platform**
    - **Frontend Dashboard**: [http://localhost:3000](http://localhost:3000)
    - **Backend API**: [http://localhost:8000](http://localhost:8000)
    - **OWASP ZAP Interface**: [http://localhost:8095](http://localhost:8095)
@@ -114,19 +96,17 @@ The platform is fully containerized using Docker, ensuring a consistent environm
 
 ---
 
-## 🤝 Contribution
-
-Contributions are welcome! Please follow these steps:
-1. Fork the project.
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`).
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`).
-4. Push to the branch (`git push origin feature/AmazingFeature`).
-5. Open a Pull Request.
-
----
-
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+© 2025 Darshit. All rights reserved.
+
+This project is NOT open-source.
+
+No permission is granted to use, copy, modify, distribute, or deploy this software
+
+No commercial or non-commercial reuse is allowed
+
+Written authorization from the author is mandatory
+
 
 
