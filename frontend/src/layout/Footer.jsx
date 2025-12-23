@@ -1,10 +1,7 @@
-import React from "react";
-import "../styles/Footer.css";
-
 const Footer = () => {
   return (
-    <footer className="footer">
-      © <span className="footer"> www.orangetechnolab.com | +91 88660 68968 | sales@orangewebtech.com</span>
+    <footer className="w-full py-4 text-center text-sm text-muted-foreground border-t border-border bg-card/50 backdrop-blur-sm">
+      © {new Date().getFullYear()} <span className="font-medium text-primary">TrustGrid</span>. All rights reserved.
     </footer>
   );
 };

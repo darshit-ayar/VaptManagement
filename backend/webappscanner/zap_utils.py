@@ -540,6 +540,13 @@ def ascan_status(scan_id: str) -> int:
     return 0
 
 
+def ascan_stop(scan_id: str):
+    try:
+        _zap_get_json("ascan", "action", "stop", {"scanId": scan_id})
+    except Exception as e:
+        logger.debug(f"Failed to stop ascan {scan_id}: {e}")
+
+
 # -----------------------
 # ALERTS + REPORT
 # -----------------------
@@ -770,6 +777,15 @@ def deep_scan(
                         break
                     if time.time() - t0_ajax > (ZAP_MAX_SCAN_TIME * 2):
                         return None, "Ajax Spider timeout"
+
+                    if scan_to_update:
+                        scan_to_update.refresh_from_db()
+                        if scan_to_update.status == "stopped":
+                            try:
+                                _zap_get_json("ajaxSpider", "action", "stop", {})
+                            except: pass
+                            return None, "Scan stopped by user"
+
                     time.sleep(timeout_sleep)
             except Exception as e:
                 logger.debug(f"Ajax spider failed (falling back to classic spider): {e}")
@@ -795,6 +811,15 @@ def deep_scan(
                     break
                 if time.time() - t0 > ZAP_MAX_SCAN_TIME:
                     return None, "Spider timeout"
+                
+                if scan_to_update:
+                    scan_to_update.refresh_from_db()
+                    if scan_to_update.status == "stopped":
+                        try:
+                            _zap_get_json("spider", "action", "stop", {"scanId": spider_id})
+                        except: pass
+                        return None, "Scan stopped by user"
+
                 time.sleep(timeout_sleep)
         except Exception as e:
             logger.debug(f"Classic spider failed: {e}")
@@ -833,6 +858,13 @@ def deep_scan(
                 break
             if time.time() - t0_ascan > ZAP_MAX_SCAN_TIME:
                 return None, "Active scan timeout"
+
+            if scan_to_update:
+                scan_to_update.refresh_from_db()
+                if scan_to_update.status == "stopped":
+                    ascan_stop(ascan_id)
+                    return None, "Scan stopped by user"
+
             time.sleep(timeout_sleep)
 
         try:

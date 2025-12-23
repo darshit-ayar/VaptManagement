@@ -7,19 +7,17 @@ import ssl
 import logging
 import re
 import time
+import shutil
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
 from django.conf import settings
 from django.http import JsonResponse, FileResponse
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST, require_http_methods
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 
 import requests
-import dns.resolver
 import whois
 
 logger = logging.getLogger(__name__)
@@ -28,9 +26,9 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-# Try import nmap (python-nmap). The system nmap binary must also be installed for full scanning.
+# Try import nmap (python-nmap wrapper). The system nmap binary must also be installed for full scanning.
 try:
-    import nmap  # python-nmap
+    import nmap  # python-nmap wrapper
     NM_AVAILABLE = True
 except Exception:
     NM_AVAILABLE = False
@@ -50,33 +48,45 @@ from reportlab.lib import colors
 
 from .models import NetworkScan
 
-# safety caps (single-host context)
+# -------------------------
+# Configuration & Defaults
+# -------------------------
 MAX_HOSTS_ALLOWED = getattr(settings, "VAPT_MAX_HOSTS_ALLOWED", 1024)
-
-# defaults (user requested default 1-1024)
 DEFAULT_HTTP_TIMEOUT = getattr(settings, "DOMAIN_SCAN_HTTP_TIMEOUT", 7)
+# IMPORTANT: discovery-oriented default (no service-detection) — used when frontend doesn't override
 DEFAULT_NMAP_PORTS = getattr(settings, "DOMAIN_SCAN_NMAP_PORTS", "1-1024")
-DEFAULT_NMAP_ARGS = getattr(settings, "DOMAIN_SCAN_NMAP_ARGS", "-sS -sV -Pn -T4")
+DEFAULT_NMAP_ARGS = getattr(settings, "DOMAIN_SCAN_NMAP_ARGS", "-sS -Pn -T4 --open")
 PDF_HOST_ROW_LIMIT = getattr(settings, "VAPT_PDF_HOST_ROW_LIMIT", 200)
-
 EXECUTOR = ThreadPoolExecutor(max_workers=getattr(settings, "VAPT_EXECUTOR_WORKERS", 3))
 
+# Banner/probe timeouts
+BANNER_READ_BYTES = 2048
+BANNER_TIMEOUT = 1.2
+TLS_TIMEOUT = 3.0
 
 # -------------------------
-# helpers
+# Helpers
 # -------------------------
 def normalize_input(raw: str):
     """
     Return (scheme, host, base_url).
-    Accepts: example.com, http://example.com, https://1.2.3.4:8080/path
-    Rejects: CIDR, comma lists and multi-host input (single host only).
+    Accepts single host like example.com or http://1.2.3.4:8080
+    For CIDR ranges (e.g. 192.168.0.0/24) returns (scheme, cidr, base)
+    Rejects lists of hosts separated by comma/space.
     """
     if not raw:
         return None, None, None
     r = raw.strip()
-    # Prevent CIDR / ranges / comma lists or whitespace-separated multi-targets
-    if re.search(r"^\d+\.\d+\.\d+\.\d+/\d+$", r) or ("," in r) or (" " in r and not r.startswith("http")):
+
+    # If pure CIDR provided, accept it
+    cidr_match = re.match(r"^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$", r)
+    if cidr_match:
+        return "http", r, f"http://{r}"
+
+    # Reject multi-target inputs
+    if "," in r or (" " in r and not r.startswith("http")):
         return None, None, None
+
     if "://" not in r:
         r = "http://" + r
     parsed = urlparse(r)
@@ -94,6 +104,7 @@ def parse_port_spec_to_ranges(ports_spec):
     if not ports_spec:
         return [(1, 1024)]
     ps = str(ports_spec).strip()
+    # Support commas, semicolons
     parts = [p.strip() for p in re.split(r"[;,]", ps) if p.strip()]
     ranges = []
     for p in parts:
@@ -133,19 +144,17 @@ def split_ranges_into_chunks(ranges, chunk_size=128):
             else:
                 chunks.append(f"{current}-{chunk_end}")
             current = chunk_end + 1
-    # ensure uniqueness and remove empties
     cleaned = [c for c in chunks if c and c.strip()]
     return cleaned
 
 
 def estimate_nmap_chunks_for_ports(ports_spec, chunk_size=128):
     ranges = parse_port_spec_to_ranges(ports_spec)
-    chunks = split_ranges_into_chunks(ranges, chunk_size=chunk_size)
-    return chunks
+    return split_ranges_into_chunks(ranges, chunk_size=chunk_size)
 
 
 # -------------------------
-# simple threaded TCP connect fallback scanner
+# TCP connect fallback scanner
 # -------------------------
 def tcp_port_worker(host, port, timeout=0.6):
     try:
@@ -204,25 +213,309 @@ def tcp_port_scan(hostname, ports_spec, timeout=0.6, max_workers=200, progress_c
 
 
 # -------------------------
-# nmap wrapper (robust, handles dict/list formats)
+# Service banner / TLS probe
 # -------------------------
-def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_size=128, progress_cb=None):
+def probe_service_banner(host, port, connect_timeout=BANNER_TIMEOUT, read_timeout=BANNER_TIMEOUT):
     """
-    Uses python-nmap + system nmap when available.
-    - Splits ports into chunks, runs nmap for each chunk.
-    - Merges raw results and returns consistent summary list.
-    - If nmap unavailable, falls back to tcp connect scan.
+    Best-effort banner grab and TLS detection. Returns:
+      {'banner': str|None, 'is_tls': bool, 'inferred_service': str|None}
     """
-    # If nmap python module or binary is not available, fallback to tcp connect scan
-    if not NM_AVAILABLE:
-        logger.warning("python-nmap not available, using tcp connect fallback")
+    out = {"banner": None, "is_tls": False, "inferred_service": None}
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(connect_timeout)
+        s.connect((host, int(port)))
+    except Exception:
+        return out
+
+    # Try quick TLS handshake for known TLS ports or if handshake possible
+    try:
+        if port in (443, 465, 993, 995, 8443, 9443):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            try:
+                tls_sock = ctx.wrap_socket(s, server_hostname=host, do_handshake_on_connect=True)
+                out["is_tls"] = True
+                try:
+                    cert = tls_sock.getpeercert()
+                    if cert:
+                        subj = cert.get("subject")
+                        out["banner"] = f"TLS cert subject: {subj}"
+                except Exception:
+                    pass
+                try:
+                    tls_sock.settimeout(read_timeout)
+                    data = tls_sock.recv(BANNER_READ_BYTES)
+                    if data:
+                        out["banner"] = data.decode("utf-8", errors="ignore").strip()
+                except Exception:
+                    pass
+                try:
+                    tls_sock.close()
+                except Exception:
+                    pass
+                return out
+            except Exception:
+                # TLS handshake failed, fall through to plaintext probe
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(connect_timeout)
+                try:
+                    s.connect((host, int(port)))
+                except Exception:
+                    return out
+    except Exception:
+        # ignore TLS probe errors
+        pass
+
+    # Plain TCP banner read, with a gentle HTTP probe attempt
+    try:
+        s.settimeout(read_timeout)
+        data = s.recv(BANNER_READ_BYTES)
+        if data:
+            out["banner"] = data.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        try:
+            # Try minimal HTTP HEAD
+            s.settimeout(read_timeout)
+            s.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+            data = s.recv(BANNER_READ_BYTES)
+            if data:
+                out["banner"] = data.decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+    try:
+        s.close()
+    except Exception:
+        pass
+
+    banner = (out["banner"] or "").lower()
+    if banner:
+        if "http" in banner or "server:" in banner or "get " in banner:
+            out["inferred_service"] = "http"
+        elif "smtp" in banner or "esmtp" in banner or "ehlo" in banner or "220" in banner:
+            out["inferred_service"] = "smtp"
+        elif "imap" in banner:
+            out["inferred_service"] = "imap"
+        elif "pop3" in banner:
+            out["inferred_service"] = "pop3"
+        elif "ssh" in banner:
+            out["inferred_service"] = "ssh"
+        elif "ftp" in banner:
+            out["inferred_service"] = "ftp"
+        else:
+            # extract first token as a fallback service hint
+            token = banner.splitlines()[0].strip().split(" ")[0][:80]
+            if token:
+                out["inferred_service"] = token
+    else:
+        # fallback by well-known ports
+        if port in (80, 8080, 8000, 8443):
+            out["inferred_service"] = "http"
+        elif port in (25, 587, 465):
+            out["inferred_service"] = "smtp"
+        elif port in (110, 995):
+            out["inferred_service"] = "pop3"
+        elif port in (143, 993):
+            out["inferred_service"] = "imap"
+        elif port == 22:
+            out["inferred_service"] = "ssh"
+
+    return out
+
+
+# -------------------------
+# Nmap phase 1 & 2 functions (2-phase scanning)
+# -------------------------
+def _merge_scan_into(merged_scan, nm_scan_result):
+    """
+    Merge nm._scan_result['scan'] structure into merged_scan['scan'] safely.
+    """
+    if not nm_scan_result:
+        return
+    scan_map = nm_scan_result.get("scan", {}) or {}
+    for host_ip, host_data in (scan_map or {}).items():
+        if host_ip not in merged_scan["scan"]:
+            merged_scan["scan"][host_ip] = {}
+        if not isinstance(host_data, dict):
+            continue
+        for proto_key, proto_data in (host_data or {}).items():
+            merged_scan["scan"][host_ip].setdefault(proto_key, {})
+            # Case dict: mapping port->info
+            if isinstance(proto_data, dict):
+                for port_str, info in proto_data.items():
+                    try:
+                        merged_scan["scan"][host_ip][proto_key][str(port_str)] = info
+                    except Exception:
+                        continue
+            # Case list: list of dicts with 'port' or 'portid'
+            elif isinstance(proto_data, list):
+                for entry in proto_data:
+                    if not isinstance(entry, dict):
+                        continue
+                    p = entry.get("port") or entry.get("portid")
+                    if p is None:
+                        continue
+                    merged_scan["scan"][host_ip][proto_key][str(p)] = entry
+            else:
+                logger.debug("Unexpected proto_data type for %s: %s", proto_key, type(proto_data))
+
+
+def nmap_phase1_discovery(target, ports, chunk_size=128, progress_cb=None, stop_check_cb=None):
+    """
+    Phase 1: FAST discovery of open ports across chunks. Does NOT perform version detection.
+    Returns merged_scan: {"scan": {host_ip: {proto: {port: info}}}}
+    """
+    merged_scan = {"scan": {}}
+    is_cidr = bool(re.match(r"^\d+\.\d+\.\d+\.\d+/\d+$", str(target)))
+    nmap_binary = shutil.which("nmap")
+    if not NM_AVAILABLE and not nmap_binary:
+        # CIDR requires nmap binary at least
+        if is_cidr:
+            return merged_scan
+        # fallback for single host via tcp connect
         try:
             summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
-            return {"nmap_summary": summary, "nmap_raw": None, "error": None}
-        except Exception as e:
-            return {"nmap_summary": [], "nmap_raw": None, "error": f"tcp fallback failed: {e}"}
+            # convert summary into merged_scan shape under host IP
+            try:
+                ip = socket.gethostbyname(target)
+            except Exception:
+                ip = target
+            merged_scan["scan"].setdefault(ip, {})
+            merged_scan["scan"][ip].setdefault("tcp", {})
+            for s in summary:
+                p = int(s.get("port")) if isinstance(s, dict) else int(s)
+                merged_scan["scan"][ip]["tcp"][str(p)] = {"state": "open"}
+            return merged_scan
+        except Exception:
+            return merged_scan
 
-    # prepare args (downgrade -sS to -sT if not running as root)
+    # build chunks
+    ranges = parse_port_spec_to_ranges(ports)
+    chunks = split_ranges_into_chunks(ranges, chunk_size=chunk_size)
+    if not chunks:
+        chunks = ["1-1024"]
+
+    try:
+        nm = nmap.PortScanner()
+    except Exception as e:
+        logger.warning("nmap.PortScanner init failed for phase1: %s", e)
+        return merged_scan
+
+    for idx, chunk in enumerate(chunks, start=1):
+        if callable(stop_check_cb) and stop_check_cb():
+            logger.info("Discovery stopped by user")
+            return merged_scan
+        try:
+            # discovery: SYN scan if root, else Connect scan
+            # Check for root privileges
+            try:
+                is_root = (os.geteuid() == 0)
+            except Exception:
+                is_root = False
+            
+            discovery_args = "-sS -Pn --open -T4" if is_root else "-sT -Pn --open -T4"
+            
+            nm.scan(hosts=str(target), ports=str(chunk), arguments=discovery_args)
+            raw = getattr(nm, "_scan_result", {}) or {}
+            _merge_scan_into(merged_scan, raw)
+        except Exception as e:
+            logger.warning("Phase1 chunk failed for %s ports=%s: %s", target, chunk, e)
+            # continue to next chunk
+        if callable(progress_cb):
+            try:
+                progress_cb(1, f"discovery chunk {idx}/{len(chunks)} for {target}")
+            except Exception:
+                pass
+
+    return merged_scan
+
+
+def nmap_phase2_services(target, merged_scan, progress_cb=None, stop_check_cb=None):
+    """
+    Phase 2: Service/version enrichment. Only scans discovered open ports (per-host).
+    Merges results back into merged_scan in-place and returns merged_scan.
+    """
+    if not merged_scan or "scan" not in merged_scan:
+        return merged_scan
+
+    nmap_binary = shutil.which("nmap")
+    if not NM_AVAILABLE and not nmap_binary:
+        # no enrichment possible
+        return merged_scan
+
+    try:
+        nm = nmap.PortScanner()
+    except Exception as e:
+        logger.warning("nmap.PortScanner init failed for phase2: %s", e)
+        return merged_scan
+
+    hosts = list(merged_scan["scan"].keys())
+    for idx, host_ip in enumerate(hosts, start=1):
+        if callable(stop_check_cb) and stop_check_cb():
+            logger.info("Phase2 stopped by user")
+            return merged_scan
+        # gather tcp open ports for this host
+        proto_map = merged_scan["scan"].get(host_ip, {})
+        tcp_ports = []
+        if isinstance(proto_map, dict):
+            tcp_ports = [int(p) for p in proto_map.get("tcp", {}).keys() if str(p).isdigit()]
+        if not tcp_ports:
+            if callable(progress_cb):
+                try:
+                    progress_cb(1, f"phase2 skip {idx}/{len(hosts)} {host_ip}")
+                except Exception:
+                    pass
+            continue
+
+        # prepare ports string
+        # group into comma separated sorted
+        tcp_ports_sorted = sorted(set(tcp_ports))
+        ports_str = ",".join(str(p) for p in tcp_ports_sorted)
+
+        try:
+            nm.scan(hosts=str(host_ip), ports=ports_str, arguments="-sV -Pn -T4")
+            raw = getattr(nm, "_scan_result", {}) or {}
+            _merge_scan_into(merged_scan, raw)
+        except Exception as e:
+            logger.warning("Phase2 service scan failed for %s ports=%s: %s", host_ip, ports_str, e)
+
+        if callable(progress_cb):
+            try:
+                progress_cb(1, f"service enrich {idx}/{len(hosts)} for {host_ip}")
+            except Exception:
+                pass
+
+    return merged_scan
+
+
+# -------------------------
+# Existing do_nmap_scan_single (kept for backwards compatibility)
+# -------------------------
+def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_size=128, progress_cb=None, stop_check_cb=None):
+    """
+    Robust wrapper around python-nmap + system nmap.
+    Kept for compatibility but the pipeline now prefers the 2-phase functions above.
+    """
+    # If target is CIDR and no nmap binary/module -> error
+    is_cidr = bool(re.match(r"^\d+\.\d+\.\d+\.\d+/\d+$", str(target)))
+    nmap_binary = shutil.which("nmap")
+
+    if not NM_AVAILABLE and not nmap_binary:
+        if is_cidr:
+            return {"nmap_summary": [], "nmap_raw": {"scan": {}}, "error": "nmap binary or python-nmap required for CIDR scans"}
+        # fallback to tcp connect scan for single hosts
+        try:
+            summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
+            return {"nmap_summary": summary, "nmap_raw": {"scan": {}}, "error": None}
+        except Exception as e:
+            return {"nmap_summary": [], "nmap_raw": {"scan": {}}, "error": f"tcp fallback failed: {e}"}
+
+    # Adjust args if not root
     try:
         running_as_root = (os.geteuid() == 0)
     except Exception:
@@ -231,16 +524,34 @@ def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_siz
     if not running_as_root:
         safe_args = safe_args.replace("-sS", "-sT")
 
-    nm = nmap.PortScanner()
-    last_exc = None
+    # If python-nmap present, use its PortScanner wrapper which internally uses nmap binary.
+    try:
+        nm = nmap.PortScanner()
+    except Exception as e:
+        logger.warning("Failed to init nmap.PortScanner(): %s", e)
+        # If PortScanner fails but nmap binary exists, rely on tcp fallback as last resort
+        if not nmap_binary:
+            return {"nmap_summary": [], "nmap_raw": {"scan": {}}, "error": f"nmap.PortScanner init failed: {e}"}
+        try:
+            # As a last attempt, try tcp fallback for single host
+            summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
+            return {"nmap_summary": summary, "nmap_raw": {"scan": {}}, "error": None}
+        except Exception as ee:
+            return {"nmap_summary": [], "nmap_raw": {"scan": {}}, "error": f"fallback failed: {ee}"}
+
     ranges = parse_port_spec_to_ranges(ports)
     chunks = split_ranges_into_chunks(ranges, chunk_size=chunk_size)
     if not chunks:
         chunks = ["1-1024"]
 
     merged_scan = {"scan": {}}
+    last_exc = None
 
     for idx, port_chunk in enumerate(chunks, start=1):
+        if callable(stop_check_cb) and stop_check_cb():
+            logger.info("Scan stopped by user during chunk processing")
+            return {"nmap_summary": [], "nmap_raw": merged_scan, "error": "Scan stopped by user"}
+
         attempt_args = safe_args
         chunk_succeeded = False
         for attempt in range(1, retries + 1):
@@ -251,71 +562,35 @@ def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_siz
             except Exception as e:
                 last_exc = e
                 logger.warning("nmap chunk attempt %s failed for %s ports=%s: %s", attempt, target, port_chunk, e)
-                # degrade aggressiveness then retry, but don't fail the whole scan
                 attempt_args = attempt_args.replace("-T4", "-T3").replace("-T3", "-T2").replace("-sS", "-sT")
                 time.sleep(retry_sleep)
 
-        # progress
-        try:
-            if callable(progress_cb):
+        if callable(progress_cb):
+            try:
                 progress_cb(1, f"nmap chunk {idx}/{len(chunks)} for {target}")
-        except Exception:
-            logger.exception("progress_cb invocation failed")
+            except Exception:
+                pass
 
-        # merge results from this chunk into merged_scan safely (support both dict/list formats)
+        # Merge raw result from nm._scan_result for this chunk
         try:
             raw = getattr(nm, "_scan_result", {}) or {}
-            scan_map = raw.get("scan", {}) or {}
-            for host_ip, host_data in (scan_map or {}).items():
-                if host_ip not in merged_scan["scan"]:
-                    merged_scan["scan"][host_ip] = {}
-                if not isinstance(host_data, dict):
-                    # unexpected host_data format; skip
-                    continue
-                for proto_key, proto_data in (host_data or {}).items():
-                    # prepare container for this proto
-                    merged_scan["scan"][host_ip].setdefault(proto_key, {})
-                    # Case A: proto_data is dict mapping port->info
-                    if isinstance(proto_data, dict):
-                        for port_str, info in proto_data.items():
-                            try:
-                                # store raw info, string key
-                                merged_scan["scan"][host_ip][proto_key][str(port_str)] = info
-                            except Exception:
-                                continue
-                    # Case B: proto_data is list of entries like [{"port":80,...}, ...]
-                    elif isinstance(proto_data, list):
-                        for entry in proto_data:
-                            if not isinstance(entry, dict):
-                                continue
-                            p = entry.get("port")
-                            if p is None:
-                                # some lists use "portid" key
-                                p = entry.get("portid")
-                            if p is None:
-                                continue
-                            merged_scan["scan"][host_ip][proto_key][str(p)] = entry
-                    else:
-                        # unknown proto_data format: log and skip, do not crash
-                        logger.debug("Unexpected proto_data type for %s: %s", proto_key, type(proto_data))
+            _merge_scan_into(merged_scan, raw)
         except Exception as e:
             logger.exception("Failed to merge nmap chunk result: %s", e)
 
-    # Build final consolidated port list across hosts/protocols
+    # Build final consolidated port list
     final_ports = []
     try:
         for host_ip, host_data in (merged_scan.get("scan", {}) or {}).items():
             if not isinstance(host_data, dict):
                 continue
             for proto, ports_dict in (host_data or {}).items():
-                # ports_dict should be a dict mapping port->info after merging above
                 if isinstance(ports_dict, dict):
                     for port_str, info in ports_dict.items():
-                        # info can be dict or other; handle robustly
+                        # normalize port number
                         try:
                             pnum = int(str(port_str))
                         except Exception:
-                            # sometimes entry uses a 'port' key inside info when port_str is non-numeric
                             try:
                                 pnum = int(info.get("port", 0)) if isinstance(info, dict) else None
                             except Exception:
@@ -323,72 +598,80 @@ def do_nmap_scan_single(target, ports, args, retries=3, retry_sleep=1, chunk_siz
                         if pnum is None:
                             continue
 
-                        # Service name resolution
-                        service = ""
+                        # Extract state, name, product, version safely
+                        state = None
+                        service_name = ""
+                        product = None
+                        version = None
+
                         if isinstance(info, dict):
-                            # prefer explicit 'name' if non-empty, otherwise 'service'
+                            # nmap may nest service under 'state' etc.
+                            state = info.get("state") or info.get("status") or None
+                            if isinstance(state, dict):
+                                state = state.get("state") or state.get("name") or None
                             name_candidate = info.get("name")
                             if name_candidate and str(name_candidate).strip() and str(name_candidate).strip().lower() != "unknown":
-                                service = str(name_candidate)
+                                service_name = str(name_candidate)
                             else:
                                 svc2 = info.get("service") or info.get("product") or ""
-                                service = str(svc2) if svc2 else ""
+                                service_name = str(svc2) if svc2 else ""
                             product = info.get("product") if isinstance(info.get("product"), str) else info.get("product")
                             version = info.get("version") if isinstance(info.get("version"), str) else info.get("version")
-                            state = info.get("state") or info.get("status") or None
+                        elif isinstance(info, str):
+                            state = info
                         else:
-                            # info is not dict (rare) — best-effort
-                            product = None
-                            version = None
+                            # other shapes
                             state = None
+
                         final_ports.append(
                             {
                                 "port": int(pnum),
                                 "protocol": proto,
                                 "state": state,
-                                "name": service,
+                                "name": service_name,
                                 "product": product,
                                 "version": version,
+                                "raw_info": info,
                             }
                         )
-                else:
-                    # ports_dict unexpected - skip
-                    continue
     except Exception:
         logger.exception("Failed building final port list from merged_scan")
 
-    # De-duplicate and sort by port
+    # De-duplicate and sort by port. Prefer 'open' or richer info.
     try:
         unique = {}
         for p in final_ports:
             key = (int(p.get("port", 0)), p.get("protocol", "tcp"))
-            # prefer 'open' state if duplicates
             existing = unique.get(key)
             if existing is None:
                 unique[key] = p
             else:
-                # choose one with more info
-                if (p.get("state") == "open" and existing.get("state") != "open") or (p.get("product") and not existing.get("product")):
+                prefer_new = False
+                if p.get("state") == "open" and existing.get("state") != "open":
+                    prefer_new = True
+                elif p.get("product") and not existing.get("product"):
+                    prefer_new = True
+                if prefer_new:
                     unique[key] = p
         final_ports = sorted(unique.values(), key=lambda x: int(x.get("port", 0)))
     except Exception:
         pass
 
-    # If nmap produced no results, optionally fallback to tcp connect scan to double-check
-    if not final_ports:
+    # If nmap found nothing and target is single host, fallback to tcp connect scan
+    if not final_ports and not is_cidr:
         try:
-            logger.info("nmap returned no ports for %s — attempting tcp connect fallback", target)
+            logger.info("Nmap returned no ports for %s — attempting tcp connect fallback", target)
             fallback_summary = tcp_port_scan(target, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
             if fallback_summary:
                 return {"nmap_summary": fallback_summary, "nmap_raw": merged_scan, "error": None}
         except Exception:
             pass
 
-    return {"nmap_summary": final_ports, "nmap_raw": merged_scan, "error": None if final_ports is not None else "no result"}
+    return {"nmap_summary": final_ports, "nmap_raw": merged_scan, "error": None}
 
 
 # -------------------------
-# probes (HTTP / TLS / WHOIS)
+# Probes (HTTP / TLS / WHOIS)
 # -------------------------
 def http_probe(base_url, timeout=DEFAULT_HTTP_TIMEOUT):
     out = {"status_code": None, "final_url": None, "headers": None, "error": None, "elapsed": None}
@@ -403,10 +686,12 @@ def http_probe(base_url, timeout=DEFAULT_HTTP_TIMEOUT):
     return out
 
 
-def get_tls_info(hostname, port=443, timeout=6):
+def get_tls_info(hostname, port=443, timeout=TLS_TIMEOUT):
     out = {"subject": None, "issuer": None, "notBefore": None, "notAfter": None, "error": None}
     try:
         ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
         with socket.create_connection((hostname, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
                 cert = ssock.getpeercert()
@@ -428,37 +713,262 @@ def fetch_whois(target):
 
 
 # -------------------------
-# per-host job
+# Per-host scan (single host or CIDR => returns list of host dicts)
 # -------------------------
-def run_host_scan(target_host, ports, nmap_args, base_url=None, progress_cb=None):
-    entry = {"host": target_host, "ports": [], "ip": None, "http": None, "tls": None, "whois": None, "error": None}
+def run_network_scan(target_host, ports, nmap_args, base_url=None, progress_cb=None, stop_check_cb=None):
+    """
+    Unified scan logic returns LIST of host result dicts:
+    [
+      {"host": "example.com", "ip": "1.2.3.4", "ports": [...], "http": {...}, "tls": {...}, "whois": {...}},
+      ...
+    ]
+    Implements the 2-phase scanning pipeline:
+      1) phase1: discovery (fast, no -sV)
+      2) phase2: service enrichment on discovered open ports only
+    Falls back to tcp_port_scan() for single-host if nmap isn't available.
+    """
+    # normalize target (strip protocol if present) to ensure nmap/socket works
     try:
-        entry["ip"] = socket.gethostbyname(target_host)
+        _, cleaned_host, _ = normalize_input(target_host)
+        if cleaned_host:
+            target_host = cleaned_host
     except Exception:
-        entry["ip"] = target_host
+        pass
 
-    nmap_result = do_nmap_scan_single(target_host, ports, nmap_args, progress_cb=progress_cb)
-    if nmap_result.get("error"):
-        entry["nmap_error"] = nmap_result.get("error")
-    entry["ports"] = nmap_result.get("nmap_summary", [])
+    # detect cidr
+    is_cidr = bool(re.match(r"^\d+\.\d+\.\d+\.\d+/\d+$", target_host))
 
-    # HTTP probe
+    # Phase 1: discovery
+    merged_scan = nmap_phase1_discovery(target_host, ports, chunk_size=128, progress_cb=progress_cb, stop_check_cb=stop_check_cb)
+
+    # If phase1 returned empty and it's a single host, fallback to tcp_port_scan summary
+    if (not merged_scan.get("scan")) and not is_cidr:
+        # tcp fallback summary as list of dicts
+        summary_ports = tcp_port_scan(target_host, ports, timeout=0.6, max_workers=200, progress_cb=progress_cb)
+        ip = target_host
+        try:
+            ip = socket.gethostbyname(target_host)
+        except Exception:
+            pass
+
+        enriched_ports = []
+        for p in summary_ports:
+            try:
+                port_num = int(p.get("port") if isinstance(p, dict) else p)
+            except Exception:
+                continue
+            name = p.get("name") if isinstance(p, dict) else ""
+            state = p.get("state") if isinstance(p, dict) else "open"
+            product = p.get("product") if isinstance(p, dict) else None
+            version = p.get("version") if isinstance(p, dict) else None
+
+            if not name or (isinstance(name, str) and name.lower().startswith("tcpwrap")) or name.strip() == "":
+                try:
+                    probe = probe_service_banner(ip, port_num)
+                    inferred = probe.get("inferred_service")
+                    banner = probe.get("banner")
+                    if inferred:
+                        name = inferred
+                    elif banner:
+                        name = (banner.split("\n", 1)[0])[:80]
+                except Exception:
+                    pass
+
+            enriched_ports.append({"port": port_num, "protocol": "tcp", "state": state, "name": name or "", "product": product, "version": version})
+
+        entry = {
+            "host": target_host,
+            "ip": ip,
+            "ports": enriched_ports,
+            "http": None,
+            "tls": None,
+            "whois": None,
+            "error": None
+        }
+
+        try:
+            entry["http"] = http_probe(f"http://{target_host}")
+            entry["tls"] = get_tls_info(target_host)
+            if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", target_host):
+                entry["whois"] = fetch_whois(target_host)
+        except Exception:
+            pass
+
+        return [entry]
+
+    # Phase 2: enrich discovered open ports with -sV per-host
     try:
-        probe_url = base_url or f"http://{target_host}"
-        entry["http"] = http_probe(probe_url)
-    except Exception as e:
-        entry["http"] = {"error": str(e)}
+        merged_scan = nmap_phase2_services(target_host, merged_scan, progress_cb=progress_cb, stop_check_cb=stop_check_cb)
+    except Exception:
+        logger.exception("Phase2 enrichment failed; continuing with discovery results")
 
-    # TLS
-    entry["tls"] = get_tls_info(target_host)
-    # WHOIS
-    if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", target_host):
-        entry["whois"] = fetch_whois(target_host)
-    return entry
+    raw_nmap = merged_scan or {}
+    raw_data = raw_nmap.get("scan", {}) or {}
+
+    host_results = []
+
+    # Process merged raw_data which may contain multiple hosts (CIDR or reverse lookup)
+    for ip, host_data in raw_data.items():
+        host_ports = []
+
+        if not isinstance(host_data, dict):
+            continue
+
+        for proto, pdict in host_data.items():
+            if not isinstance(pdict, dict):
+                continue
+
+            for pnum, pinfo in pdict.items():
+                # normalize and extract
+                state = None
+                name = ""
+                product = None
+                version = None
+
+                if isinstance(pinfo, dict):
+                    # common shapes: {'state':'open', 'name':'http', ...} or nested
+                    state = pinfo.get("state") or pinfo.get("status") or None
+                    if isinstance(state, dict):
+                        state = state.get("state") or state.get("name") or None
+                    name_candidate = pinfo.get("name")
+                    if name_candidate and str(name_candidate).strip() and str(name_candidate).strip().lower() != "unknown":
+                        name = str(name_candidate)
+                    else:
+                        svc2 = pinfo.get("service") or pinfo.get("product") or ""
+                        name = str(svc2) if svc2 else ""
+                    product = pinfo.get("product") if isinstance(pinfo.get("product"), str) else pinfo.get("product")
+                    version = pinfo.get("version") if isinstance(pinfo.get("version"), str) else pinfo.get("version")
+                    # also handle some nmap shapes where service details nested in "service" dict
+                    if not name and isinstance(pinfo.get("service"), dict):
+                        svc = pinfo.get("service")
+                        nm_name = svc.get("name") or svc.get("product") or ""
+                        if nm_name:
+                            name = str(nm_name)
+                        if not product and svc.get("product"):
+                            product = svc.get("product")
+                        if not version and svc.get("version"):
+                            version = svc.get("version")
+                elif isinstance(pinfo, str):
+                    state = pinfo
+                else:
+                    # try common list/array shape
+                    try:
+                        if isinstance(pinfo, (list, tuple)) and pinfo:
+                            candidate = pinfo[0]
+                            if isinstance(candidate, dict):
+                                state = candidate.get("state") or None
+                                name = candidate.get("name") or ""
+                                product = candidate.get("product") or None
+                                version = candidate.get("version") or None
+                    except Exception:
+                        pass
+
+                try:
+                    port_int = int(str(pnum))
+                except Exception:
+                    try:
+                        port_int = int(pinfo.get("port")) if isinstance(pinfo, dict) else None
+                    except Exception:
+                        port_int = None
+
+                if port_int is None:
+                    continue
+
+                # If state missing but we have name/product -> assume open
+                if not state and (name or product or version):
+                    state = "open"
+
+                needs_probe = False
+                if state and str(state).lower() == "open":
+                    if not name or str(name).strip() == "" or str(name).lower().startswith("tcpwrap") or str(name).lower() in ("unknown", "filtered"):
+                        needs_probe = True
+                else:
+                    if str(state).lower() in ("open|filtered", "openfiltered", "filtered", ""):
+                        needs_probe = True
+
+                inferred_name = name
+                inferred_product = product
+                inferred_version = version
+
+                if needs_probe:
+                    try:
+                        probe = probe_service_banner(ip, port_int)
+                        if probe.get("inferred_service"):
+                            inferred_name = probe.get("inferred_service")
+                        elif probe.get("banner"):
+                            b = probe.get("banner").splitlines()[0].strip()[:200]
+                            if b:
+                                inferred_name = inferred_name or b
+                        if probe.get("is_tls") and not inferred_name:
+                            inferred_name = "https"
+                    except Exception:
+                        pass
+
+                if str(state).lower() == "open" or needs_probe:
+                    host_ports.append({
+                        "port": port_int,
+                        "protocol": proto,
+                        "state": state or "open",
+                        "name": inferred_name or "",
+                        "product": inferred_product,
+                        "version": inferred_version
+                    })
+
+        host_ports.sort(key=lambda x: x['port'])
+
+        # extract hostname if available
+        hostnames_list = host_data.get('hostnames', []) if isinstance(host_data, dict) else []
+        name = ip
+        if isinstance(hostnames_list, list) and hostnames_list:
+            first_hn = hostnames_list[0]
+            if isinstance(first_hn, dict):
+                name = first_hn.get('name', ip)
+            elif isinstance(first_hn, str):
+                name = first_hn
+        if not name:
+            name = ip
+
+        entry = {
+            "host": name,
+            "ip": ip,
+            "ports": host_ports,
+            "http": None,
+            "tls": None,
+            "whois": None
+        }
+
+        # For non-CIDR single-host like scans, do HTTP/TLS probe
+        if not is_cidr:
+            try:
+                entry["http"] = http_probe(f"http://{entry['host']}")
+                entry["tls"] = get_tls_info(entry['host'])
+            except Exception:
+                pass
+
+        # WHOIS for hostnames only
+        if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", name):
+            try:
+                entry["whois"] = fetch_whois(name)
+            except Exception:
+                entry["whois"] = {"error": "whois failed"}
+
+        host_results.append(entry)
+
+    return host_results
+
+
+def run_host_scan(target_host, ports, nmap_args, base_url=None, progress_cb=None):
+    """
+    Backwards-compatible single-host wrapper returning the first host result.
+    """
+    results = run_network_scan(target_host, ports, nmap_args, base_url=base_url, progress_cb=progress_cb)
+    if results:
+        return results[0]
+    return {"host": target_host, "ports": [], "error": "No results"}
 
 
 # -------------------------
-# background runner
+# Background runner
 # -------------------------
 def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
     scan_obj = NetworkScan.objects.filter(id=scan_id).first()
@@ -467,12 +977,10 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         return
 
     try:
-        # estimate steps
         chunk_size = 128
         port_chunks = estimate_nmap_chunks_for_ports(ports, chunk_size=chunk_size)
         chunks_per_host = max(1, len(port_chunks))
-        steps_per_host = 1 + chunks_per_host + 2  # resolve + nmap chunks + http + tls
-        estimated_total_steps = max(1, steps_per_host)
+        estimated_total_steps = max(1, 1 + chunks_per_host + 2)  # resolve + nmap chunks + http + tls
 
         scan_obj.status = NetworkScan.STATUS_RUNNING
         scan_obj.progress = 0
@@ -481,8 +989,8 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
         scan_obj.scan_started_at = timezone.now()
         scan_obj.save()
 
-        host_results = []
         completed_steps = 0
+        host_results = []
 
         def progress_cb(increment=1, message=None):
             nonlocal completed_steps, scan_obj, host_results
@@ -500,68 +1008,47 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
             except Exception:
                 logger.exception("progress_cb save failed")
 
-        # Single host scanning
-        scan_obj.progress_message = f"Scanning {target_host} ..."
-        scan_obj.save(update_fields=["progress_message"])
-
         # Resolve
+        scan_obj.progress_message = f"Resolving {target_host} ..."
+        scan_obj.save(update_fields=["progress_message"])
         try:
             ip = socket.gethostbyname(target_host)
         except Exception:
             ip = target_host
         progress_cb(1, f"resolve {target_host}")
 
-        # Nmap (or fallback)
-        nmap_res = do_nmap_scan_single(target_host, ports, nmap_args, progress_cb=progress_cb)
-        entry = {
-            "host": target_host,
-            "ip": ip,
-            "ports": nmap_res.get("nmap_summary", []),
-            "http": None,
-            "tls": None,
-            "whois": None,
-            "error": None,
-        }
-        if nmap_res.get("error"):
-            entry["error"] = nmap_res.get("error")
+        # Run unified runner (handles CIDR or single-host)
+        host_results = run_network_scan(
+            target_host,
+            ports,
+            nmap_args,
+            base_url=None,
+            progress_cb=progress_cb,
+            stop_check_cb=lambda: NetworkScan.objects.filter(id=scan_id).first().status == "stopped"
+        )
 
-        # HTTP
-        try:
-            entry["http"] = http_probe(f"http://{target_host}")
-        except Exception as e:
-            entry["http"] = {"error": str(e)}
-        progress_cb(1, f"http {target_host}")
-
-        # TLS
-        entry["tls"] = get_tls_info(target_host)
-        progress_cb(1, f"tls {target_host}")
-
-        # WHOIS (if hostname)
-        if not re.match(r"^(\d{1,3}\.){3}\d{1,3}$", target_host):
-            entry["whois"] = fetch_whois(target_host)
-
-        host_results.append(entry)
+        # Persist results
         try:
             scan_obj.hosts = host_results
             scan_obj.total_hosts = len(host_results)
             scan_obj.total_open_ports = sum(len(h.get("ports", [])) for h in host_results)
-            scan_obj.save(update_fields=["hosts", "total_hosts", "total_open_ports"])
+            try:
+                scan_obj.raw_nmap_text = json.dumps(host_results)
+            except Exception:
+                scan_obj.raw_nmap_text = None
+            scan_obj.status = NetworkScan.STATUS_COMPLETED
+            scan_obj.progress = scan_obj.progress_total
+            scan_obj.summary = {"status": "completed", "method": "nmap_cidr" if any(re.match(r"^\d+\.\d+\.\d+\.\d+/\d+$", target_host) for _ in [0]) else "nmap_single"}
+            scan_obj.progress_message = "Completed"
+            scan_obj.save()
+            logger.info("Scan %s completed", scan_id)
         except Exception:
             logger.exception("failed to save host snapshot")
+            scan_obj.status = NetworkScan.STATUS_FAILED
+            scan_obj.save()
 
-        # finalise
-        scan_obj.status = NetworkScan.STATUS_COMPLETED
-        scan_obj.progress = scan_obj.progress_total
-        scan_obj.summary = {"status": "completed", "method": "nmap_single" if NM_AVAILABLE else "tcp_fallback"}
-        try:
-            scan_obj.raw_nmap_text = json.dumps(host_results)
-        except Exception:
-            scan_obj.raw_nmap_text = None
-        scan_obj.progress_message = "Completed"
-        scan_obj.save()
-        logger.info("Scan %s completed", scan_id)
     except Exception as e:
-        logger.exception("Background scan %s failed", scan_id)
+        logger.exception("Background scan %s failed: %s", scan_id, e)
         try:
             scan_obj.status = NetworkScan.STATUS_FAILED
             scan_obj.error_message = str(e)
@@ -578,8 +1065,8 @@ def background_scan_task(scan_id, target_host, ports, nmap_args, user_id=None):
 @permission_classes([IsAuthenticated])
 def scan_endpoint(request):
     """
-    Starts a single-host scan. Default ports = DEFAULT_NMAP_PORTS (1-1024),
-    but frontend can override by sending 'ports' in payload (e.g. "1-65535" or "22,80,443").
+    Starts a single-host or CIDR scan. Default ports = DEFAULT_NMAP_PORTS (1-1024).
+    Frontend supplies: {"target":"example.com", "ports":"1-1024", "nmap_args":"-sV -Pn"}
     """
     data = request.data
 
@@ -592,26 +1079,25 @@ def scan_endpoint(request):
 
     scheme, host, base_url = normalize_input(target_raw)
     if not host:
-        return JsonResponse({"error": "Invalid target. CIDR, ranges, or multiple targets are not allowed."}, status=400)
+        return JsonResponse({"error": "Invalid target. Provide single host or CIDR (no comma lists)."}, status=400)
 
-    # estimate steps based on chunks for progress
+    # estimate steps
     try:
         chunk_size = 128
         port_chunks = estimate_nmap_chunks_for_ports(ports, chunk_size=chunk_size)
         chunks_per_host = max(1, len(port_chunks))
-        steps_per_host = 1 + chunks_per_host + 2  # resolve + nmap chunks + http + tls
+        steps_per_host = 1 + chunks_per_host + 2
         estimated_total_steps = max(1, steps_per_host)
     except Exception:
         estimated_total_steps = 4
 
-    # create scan record
     try:
         scan_obj = NetworkScan.objects.create(
             user=request.user,
             target_raw=target_raw,
             normalized_target=str(host),
             created_at=timezone.now(),
-            scan_started_at=timezone.now(),  # ensure not-null
+            scan_started_at=timezone.now(),
             status=NetworkScan.STATUS_PENDING,
             progress=0,
             progress_total=estimated_total_steps,
@@ -679,7 +1165,6 @@ def get_scan_result(request, scan_id):
     )
 
 
-
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def history_endpoint(request):
@@ -687,7 +1172,7 @@ def history_endpoint(request):
         limit = int(request.GET.get("limit", 50))
     except Exception:
         limit = 50
-    
+
     scans = NetworkScan.objects.filter(user=request.user).order_by("-created_at")[:limit]
     data = [
         {
@@ -894,3 +1379,15 @@ def download_scan_pdf(request, scan_id):
 def clear_history(request):
     NetworkScan.objects.filter(user=request.user).delete()
     return Response({"status": "cleared"})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def stop_scan(request, scan_id):
+    scan = get_object_or_404(NetworkScan, id=scan_id, user=request.user)
+    if scan.status in [NetworkScan.STATUS_PENDING, NetworkScan.STATUS_RUNNING]:
+        scan.status = "stopped"
+        scan.progress_message = "Stopping..."
+        scan.save()
+        return JsonResponse({"message": "Scan stop requested"}, status=200)
+    return JsonResponse({"message": "Scan execution already finished or stopped"}, status=200)

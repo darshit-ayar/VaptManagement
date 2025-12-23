@@ -1,7 +1,7 @@
 // === PasswordVault.js ===
 import React, { useEffect, useState } from 'react';
 import { fetchPasswords, deletePassword } from './passwordService';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth } from '../../context/AuthContextNew';
 import { Navigate } from 'react-router-dom';
 
 import AddPasswordModal from './AddPasswordModal';

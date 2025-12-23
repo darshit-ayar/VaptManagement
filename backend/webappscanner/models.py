@@ -6,6 +6,7 @@ class WebAppScan(models.Model):
         ("pending", "Pending"),
         ("scanning", "Scanning"),
         ("completed", "Completed"),
+        ("stopped", "Stopped by User"),
         ("error", "Error"),
     )
 

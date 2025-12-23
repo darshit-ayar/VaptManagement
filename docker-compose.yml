@@ -1,4 +1,3 @@
-
 services:
   web:
     build:
@@ -13,6 +12,9 @@ services:
       - ./zap_reports:/app/zap_reports
     env_file:
       - .env
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_TASK_ALWAYS_EAGER=False
     ports:
       - "8000:8000"
     restart: unless-stopped
@@ -39,14 +41,7 @@ services:
     image: ghcr.io/zaproxy/zaproxy:stable
     container_name: zap
     command: >
-      zap.sh -daemon -host 0.0.0.0 -port 8095
-      -config api.key=changeme
-      -config api.addrs.addr.name=.*
-      -config api.addrs.addr.regex=true
-      -config mode=attack
-      -config ascan.enableScanners=true
-      -config ascan.delayInMs=50
-      -config connection.timeoutInSecs=600
+      zap.sh -daemon -host 0.0.0.0 -port 8095 -config api.key=changeme -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true -config mode=attack -config ascan.enableScanners=true -config ascan.delayInMs=50 -config connection.timeoutInSecs=600
     ports:
       - "8095:8095"
     volumes:
@@ -58,13 +53,67 @@ services:
     networks:
       - vapt-net
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8095/JSON/core/view/version/?apikey=changeme"]
+      test: [ "CMD", "curl", "-f", "http://localhost:8095/JSON/core/view/version/?apikey=changeme" ]
       interval: 5s
       timeout: 3s
       retries: 25
 
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    networks:
+      - vapt-net
+
+  celery_worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: celery_worker
+    command: python -m celery -A vaptmanagement worker --loglevel=info
+    volumes:
+      - ./backend:/app
+      - ./backend/media:/app/media
+      - ./backend/db.sqlite3:/app/db.sqlite3
+      - ./zap_reports:/app/zap_reports
+    env_file:
+      - .env
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_TASK_ALWAYS_EAGER=False
+    depends_on:
+      - redis
+      - web
+    restart: unless-stopped
+    networks:
+      - vapt-net
+
+  celery_beat:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: celery_beat
+    command: python -m celery -A vaptmanagement beat --loglevel=info
+    volumes:
+      - ./backend:/app
+      - ./backend/db.sqlite3:/app/db.sqlite3
+    env_file:
+      - .env
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_TASK_ALWAYS_EAGER=False
+    depends_on:
+      - redis
+      - web
+    restart: unless-stopped
+    networks:
+      - vapt-net
+
 volumes:
   static_volume:
+
 
 networks:
   vapt-net:

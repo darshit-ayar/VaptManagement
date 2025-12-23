@@ -7,9 +7,12 @@ import io
 import base64
 import logging
 import os
+from django.http import HttpResponse
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.decorators import permission_classes
+from rest_framework.permissions import IsAuthenticated
 
 # Try to import cryptography
 try:
@@ -436,7 +439,7 @@ def _generate_pdf(domain, parsed, tls_version, supported_versions, vulns, negoti
 
 def save_scan_history(domain, status, result_dict, pdf_base64, user=None):
     try:
-        SSLScan.objects.create(
+        return SSLScan.objects.create(
             user=user,
             domain=domain,
             status=status,
@@ -448,6 +451,7 @@ def save_scan_history(domain, status, result_dict, pdf_base64, user=None):
         )
     except Exception:
         logger.exception("Failed to save SSL scan history")
+        return None
 
 
 @api_view(["POST"])
@@ -528,17 +532,40 @@ def scan_ssl(request):
         pdf_base64 = base64.b64encode(pdf_buffer.getvalue()).decode("utf-8")
 
         # Save history (associate user if available)
-        save_scan_history(domain, "success", readable_result, pdf_base64, user=getattr(request, "user", None) if request.user and request.user.is_authenticated else None)
+        scan_obj = save_scan_history(domain, "success", readable_result, pdf_base64, user=getattr(request, "user", None) if request.user and request.user.is_authenticated else None)
 
-        return Response({"result": readable_result, "pdf_base64": pdf_base64})
+        return Response({
+            "result": readable_result, 
+            "pdf_base64": pdf_base64,
+            "scan_id": scan_obj.id if scan_obj else None
+        })
     except Exception as exc:
         traceback.print_exc()
         logger.exception("Unexpected error in scan_ssl")
         return Response({"error": f"Unexpected error: {exc}"}, status=500)
 
 
-from rest_framework.decorators import permission_classes
-from rest_framework.permissions import IsAuthenticated
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def download_ssl_report(request, pk):
+    try:
+        scan = SSLScan.objects.get(id=pk, user=request.user)
+    except SSLScan.DoesNotExist:
+        return Response({"error": "Scan not found"}, status=404)
+
+    if not scan.pdf_report:
+        return Response({"error": "No report available"}, status=404)
+
+    try:
+        pdf_bytes = base64.b64decode(scan.pdf_report)
+        response = HttpResponse(pdf_bytes, content_type='application/pdf')
+        response['Content-Disposition'] = f'attachment; filename="ssl_scan_{pk}.pdf"'
+        return response
+    except Exception:
+        return Response({"error": "Failed to generate report"}, status=500)
+
+
+
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])

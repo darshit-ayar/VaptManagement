@@ -1,13 +1,219 @@
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Cybersecurity Dashboard Design System */
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap');
+
+@layer base {
+  :root {
+    /* Core Colors - Dark Cybersecurity Theme */
+    --background: 230 45% 6%;
+    --foreground: 210 40% 96%;
+
+    --card: 230 35% 10%;
+    --card-foreground: 210 40% 96%;
+
+    --popover: 230 35% 10%;
+    --popover-foreground: 210 40% 96%;
+
+    /* Primary - Cyan/Sky Blue */
+    --primary: 199 89% 60%;
+    --primary-foreground: 230 45% 6%;
+
+    /* Secondary - Darker card surface */
+    --secondary: 230 35% 14%;
+    --secondary-foreground: 210 40% 96%;
+
+    /* Muted */
+    --muted: 230 25% 18%;
+    --muted-foreground: 215 20% 55%;
+
+    /* Accent - Cyan glow */
+    --accent: 199 89% 60%;
+    --accent-foreground: 230 45% 6%;
+
+    /* Success - Green */
+    --success: 140 98% 25%;
+    --success-foreground: 210 40% 96%;
+
+    /* Warning - Amber */
+    --warning: 45 93% 47%;
+    --warning-foreground: 230 45% 6%;
+
+    /* Destructive - Coral Red */
+    --destructive: 0 72% 60%;
+    --destructive-foreground: 210 40% 98%;
+
+    --border: 230 25% 18%;
+    --input: 230 25% 18%;
+    --ring: 199 89% 60%;
+
+    --radius: 0.75rem;
+
+    /* Chart colors */
+    --chart-webapp: 199 89% 60%;
+    --chart-network: 140 98% 35%;
+    --chart-api: 280 70% 55%;
+    --chart-domain: 45 93% 47%;
+    --chart-ssl: 0 72% 60%;
+
+    /* Glow effects */
+    --glow-primary: 0 0 20px hsl(199 89% 60% / 0.4);
+    --glow-success: 0 0 20px hsl(140 98% 25% / 0.4);
+    --glow-warning: 0 0 20px hsl(45 93% 47% / 0.4);
+
+    /* Sidebar */
+    --sidebar-background: 230 35% 8%;
+    --sidebar-foreground: 210 40% 96%;
+    --sidebar-primary: 199 89% 60%;
+    --sidebar-primary-foreground: 230 45% 6%;
+    --sidebar-accent: 230 35% 14%;
+    --sidebar-accent-foreground: 210 40% 96%;
+    --sidebar-border: 230 25% 18%;
+    --sidebar-ring: 199 89% 60%;
+  }
+
+  .dark {
+    /* Same as root - this is a dark-first design */
+    --background: 230 45% 6%;
+    --foreground: 210 40% 96%;
+    --card: 230 35% 10%;
+    --card-foreground: 210 40% 96%;
+    --popover: 230 35% 10%;
+    --popover-foreground: 210 40% 96%;
+    --primary: 199 89% 60%;
+    --primary-foreground: 230 45% 6%;
+    --secondary: 230 35% 14%;
+    --secondary-foreground: 210 40% 96%;
+    --muted: 230 25% 18%;
+    --muted-foreground: 215 20% 55%;
+    --accent: 199 89% 60%;
+    --accent-foreground: 230 45% 6%;
+    --destructive: 0 72% 60%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 230 25% 18%;
+    --input: 230 25% 18%;
+    --ring: 199 89% 60%;
+  }
 }
 
-code {
-  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
-    monospace;
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+
+  /* Custom scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-background;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-muted rounded-full;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-muted-foreground/50;
+  }
+}
+
+@layer components {
+  /* Glow effects */
+  .glow-primary {
+    box-shadow: var(--glow-primary);
+  }
+
+  .glow-success {
+    box-shadow: var(--glow-success);
+  }
+
+  .glow-warning {
+    box-shadow: var(--glow-warning);
+  }
+
+  /* Card hover effect */
+  .card-hover {
+    @apply transition-all duration-300 hover:border-primary/50;
+  }
+
+  .card-hover:hover {
+    box-shadow: 0 0 30px hsl(199 89% 60% / 0.1);
+  }
+
+  /* Text glow */
+  .text-glow {
+    text-shadow: 0 0 10px hsl(199 89% 60% / 0.5);
+  }
+
+  /* Pulse animation for live elements */
+  .pulse-live {
+    animation: pulse-glow 2s ease-in-out infinite;
+  }
+
+  @keyframes pulse-glow {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.6;
+    }
+  }
+
+  /* Gradient border */
+  .gradient-border {
+    position: relative;
+  }
+
+  .gradient-border::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: linear-gradient(135deg, hsl(199 89% 60%), hsl(140 98% 35%));
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+
+  /* Scanner type badges */
+  .badge-webapp {
+    @apply bg-primary/20 text-primary border-primary/30;
+  }
+
+  .badge-network {
+    @apply bg-success/20 text-success border-success/30;
+  }
+
+  .badge-api {
+    @apply bg-purple-500/20 text-purple-400 border-purple-500/30;
+  }
+
+  .badge-domain {
+    @apply bg-warning/20 text-warning border-warning/30;
+  }
+
+  .badge-ssl {
+    @apply bg-destructive/20 text-destructive border-destructive/30;
+  }
+}
+
+@layer utilities {
+  .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+  }
+
+  .font-sans {
+    font-family: 'Inter', system-ui, sans-serif;
+  }
 }

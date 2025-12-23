@@ -1,4 +1,4 @@
-FROM python:3.12
+FROM python:3.12-alpine
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
@@ -15,6 +15,7 @@ RUN apk add --no-cache \
     pango-dev \
     gdk-pixbuf-dev \
     nmap \
+    nmap-scripts \
     libffi-dev \
     musl-dev \
     jpeg-dev \
@@ -22,7 +23,7 @@ RUN apk add --no-cache \
     linux-headers \
     curl
 
-COPY requirements.txt /app/requirements.txt
+COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/requirements.txt
 
 COPY backend /app

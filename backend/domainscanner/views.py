@@ -333,6 +333,44 @@ def download_scan_pdf(request, scan_id):
         normal = styles["Normal"]
 
         elements = []
+
+        from django.conf import settings
+        import os
+        # Optional logos (safe fallback)
+        LOGO_RIGHT_PATH = os.path.join(settings.MEDIA_ROOT, "HomeIcon.png")
+        LOGO_LEFT_PATH = os.path.join(settings.MEDIA_ROOT, "OTlogo.jpg")
+
+        def _safe_image(path, width, height):
+            try:
+                if path and os.path.exists(path):
+                    return Image(path, width=width, height=height)
+            except Exception:
+                pass
+            return Paragraph("", normal)
+
+        logo_left = _safe_image(LOGO_LEFT_PATH, 55, 55)
+        logo_right = _safe_image(LOGO_RIGHT_PATH, 70, 70)
+
+        # Header table: compute usable page width so we never overflow margins
+        usable_width = doc.pagesize[0] - doc.leftMargin - doc.rightMargin
+        header_cols = [70, usable_width - 140, 70]
+        header_table = Table(
+            [[logo_left, Paragraph("<b>Orange Technolab Pvt. Ltd.<br/> ISO 9001 & 27001 Certified Company<br/></b>", styles["Heading3"]),logo_right]],
+            colWidths=header_cols,
+            hAlign="LEFT",
+        )
+        header_table.setStyle(
+            TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+                ]
+            )
+        )
+        elements.append(header_table)
+        elements.append(Spacer(1, 12))
+
         elements.append(Paragraph(f"Domain Scan Report — {s.domain}", title_style))
         elements.append(Spacer(1, 12))
 

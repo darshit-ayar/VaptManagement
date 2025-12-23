@@ -34,9 +34,12 @@ def _background_scan(scan_id: int):
 
         if alerts is None:
             # deep_scan returned (None, error_message)
-            scan.status = "error"
+            if report_path == "Scan stopped by user":
+                scan.status = "stopped"
+            else:
+                scan.status = "error"
             scan.error_message = report_path or "Unknown error from ZAP utilities"
-            logger.error(f"Scan {scan_id} failed: {scan.error_message}")
+            logger.error(f"Scan {scan_id} ended: {scan.error_message}")
         else:
             scan.status = "completed"
             scan.result_json = {
@@ -45,7 +48,8 @@ def _background_scan(scan_id: int):
             }
             scan.html_report_path = report_path or scan.html_report_path
 
-        scan.progress = 100
+        if scan.status != "stopped":
+             scan.progress = 100
 
     except Exception as e:
         # log stacktrace (so you see it in terminal)
@@ -57,6 +61,20 @@ def _background_scan(scan_id: int):
     finally:
         scan.finished_at = timezone.now()
         scan.save()
+
+
+class StopScanView(APIView):
+    permission_classes = [IsAuthenticated]
+    def post(self, request, scan_id, *args, **kwargs):
+        try:
+            scan = WebAppScan.objects.get(id=scan_id, user=request.user)
+            if scan.status in ["pending", "scanning"]:
+                scan.status = "stopped"
+                scan.save()
+                return Response({"message": "Scan stop requested"}, status=status.HTTP_200_OK)
+            return Response({"message": "Scan already finished or stopped"}, status=status.HTTP_400_BAD_REQUEST)
+        except WebAppScan.DoesNotExist:
+            return Response({"error": "Scan not found"}, status=status.HTTP_404_NOT_FOUND)
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -177,8 +195,8 @@ class ScanHistoryView(APIView):
 
 
 from django.http import HttpResponse
-from xhtml2pdf import pisa
 from io import BytesIO
+from vaptmanagement.pdf_generator import generate_pdf_report
 
 class DownloadPDFView(APIView):
     permission_classes = [IsAuthenticated]
@@ -188,25 +206,39 @@ class DownloadPDFView(APIView):
         except WebAppScan.DoesNotExist:
             return Response({"error": "Scan not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        if not scan.html_report_path or not os.path.exists(scan.html_report_path):
-            return Response({"error": "Report not available"}, status=status.HTTP_404_NOT_FOUND)
-
         try:
-            # Read HTML content
-            with open(scan.html_report_path, "r", encoding="utf-8") as f:
-                html_content = f.read()
+            # Prepare data for PDF generator
+            results = []
+            if scan.result_json:
+                # webappscanner typically has 'raw_alerts' inside result_json
+                raw_alerts = scan.result_json.get("raw_alerts", None)
+                if raw_alerts is None:
+                    # fallback if stored directly
+                    raw_alerts = scan.result_json.get("alerts", [])
+                
+                for alert in raw_alerts:
+                    results.append({
+                        "severity": alert.get("risk", "Info"),
+                        "title": alert.get("alert", "Unknown Vulnerability"),
+                        "url": alert.get("url", ""),
+                        "description": alert.get("description", ""),
+                        "solution": alert.get("solution", "")
+                    })
+
+            meta = {
+                "target": scan.target_url,
+                "date": scan.finished_at.strftime("%Y-%m-%d %H:%M:%S") if scan.finished_at else "Unknown",
+                "scan_type": "Web Application Scan"
+            }
+
+            buffer = BytesIO()
+            generate_pdf_report(meta, results, buffer)
             
-            # Convert to PDF
-            result = BytesIO()
-            pdf = pisa.pisaDocument(BytesIO(html_content.encode("utf-8")), result)
-            
-            if not pdf.err:
-                response = HttpResponse(result.getvalue(), content_type='application/pdf')
-                response['Content-Disposition'] = f'attachment; filename="scan_{pk}.pdf"'
-                return response
-            else:
-                 return Response({"error": "Error generating PDF"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            buffer.seek(0)
+            response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+            response['Content-Disposition'] = f'attachment; filename="webapp_scan_{pk}.pdf"'
+            return response
 
         except Exception as e:
-            logger.exception("Failed to serve report file:")
-            return Response({"error": "Could not read report file", "details": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            logger.exception("Failed to generate PDF report:")
+            return Response({"error": "Could not generate PDF", "details": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

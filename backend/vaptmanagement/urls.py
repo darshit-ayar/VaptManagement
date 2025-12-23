@@ -9,4 +9,6 @@ urlpatterns = [
     path("api/apiscanner/", include("apiscanner.urls")),
     path("api/sslscanner/", include("sslscanner.urls")),
     path("api/domainscanner/", include("domainscanner.urls")),
+    path("api/security/", include("security.urls")),
+    path("api/schedule/", include("schedule.urls")),
 ]

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { editPassword } from './passwordService';
-import { useAuth } from '../../context/AuthContext';
+import { useAuth } from '../../context/AuthContextNew';
 
 const EditPasswordModal = ({ entry, onClose }) => {
   const { token } = useAuth();
