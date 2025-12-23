@@ -45,7 +45,7 @@ This system provides a unified dashboard to manage, schedule, and execute securi
 | **Core Engines** | OWASP ZAP, Nmap, Google Gemini AI (Integration) |
 | **Async Tasks** | Celery, Redis |
 | **Infrastructure** | Docker, Docker Compose, Nginx, Gunicorn |
-| **Database** | SQLite (Dev) / PostgreSQL (Prod ready) |
+| **Database** | SQLite |
 
 ---
 
@@ -129,3 +129,4 @@ Contributions are welcome! Please follow these steps:
 ## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
