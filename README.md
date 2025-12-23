@@ -1,6 +1,5 @@
 🛡️ VAPT Management Platform
 
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Docker](https://img.shields.io/badge/docker-ready-blue.svg)
 ![React](https://img.shields.io/badge/frontend-React-61DAFB.svg)
 ![Django](https://img.shields.io/badge/backend-Django-092E20.svg)
@@ -129,4 +128,5 @@ Contributions are welcome! Please follow these steps:
 ## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
 
