@@ -12,11 +12,12 @@ import DomainScanner from "./features/domainscanner/DomainScanner";
 import ScheduledScans from "./features/schedule/ScheduledScans";
 
 import Dashboard from './features/dashboard/Dashboard';
+import UserManagement from './features/admin/UserManagement';
 
 import { ScanProvider } from './context/ScanContext';
 
 const AppRoutes = () => {
-  const { isAuthenticated, isLoading } = useAuth();
+  const { isAuthenticated, isLoading, user } = useAuth();
 
   if (isLoading) {
     return <div className="loading-screen">Loading...</div>;
@@ -42,6 +43,7 @@ const AppRoutes = () => {
           <Route path="/apiscanner" element={<Layout><ApiScanner /></Layout>} />
           <Route path="/sslscanner" element={<Layout><SSLScanner /></Layout>} />
           <Route path="/schedule" element={<Layout><ScheduledScans /></Layout>} />
+          <Route path="/user-management" element={<Layout><UserManagement /></Layout>} />
         </>
       )}
 

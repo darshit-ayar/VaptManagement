@@ -12,7 +12,7 @@ const logos = {
 
 const Navbar = () => {
   const { pathname } = useLocation();
-  const { logout } = useAuth();
+  const { logout, user } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const toggleSidebar = () => {
@@ -47,6 +47,7 @@ const Navbar = () => {
           <Link to="/networkscanner">Network scanning</Link>
           <Link to="/APIScanner">API scanning</Link>
           <Link to="/sslscanner">SSL/TLS</Link>
+          <Link to="/user-management">User Management</Link>
           <button className="logout-btn" onClick={logout}>
             Logout
           </button>
@@ -81,6 +82,9 @@ const Navbar = () => {
           </Link>
           <Link to="/sslscanner" onClick={closeSidebar}>
             SSL/TLS
+          </Link>
+          <Link to="/user-management" onClick={closeSidebar}>
+            User Management
           </Link>
           <button
             className="logout-btn"

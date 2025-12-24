@@ -1359,3 +1359,77 @@ VaptManagement/
    • backend/view_output_darshit.txt
    • progress.md
 
+- [2025-12-24 13:29:29] Committing changes:
+   • .gitignore
+   • README.md
+   • backend/accounts/migrations/0002_userprofile.py
+   • backend/accounts/migrations/0003_userprofile_is_master_admin.py
+   • backend/accounts/models.py
+   • backend/accounts/serializers.py
+   • backend/accounts/signals.py
+   • backend/accounts/urls.py
+   • backend/accounts/views.py
+   • backend/apiscanner/views.py
+   • backend/apiscanner/zap_launcher.py
+   • backend/celerybeat-schedule
+   • backend/promote_to_master.py
+   • debug_network_scanner.py
+   • docker-compose.yml
+   • frontend/src/App.js
+   • frontend/src/components/Header.tsx
+   • frontend/src/context/AuthContextNew.tsx
+   • frontend/src/features/admin/UserManagement.tsx
+   • frontend/src/layout/Navbar.jsx
+   • frontend/src/services/api.ts
+   • testfile.txt
+
+- [2025-12-24 13:47:37] Committing changes:
+   • .gitignore
+   • README.md
+   • backend/accounts/migrations/0002_userprofile.py
+   • backend/accounts/migrations/0003_userprofile_is_master_admin.py
+   • backend/accounts/models.py
+   • backend/accounts/serializers.py
+   • backend/accounts/signals.py
+   • backend/accounts/urls.py
+   • backend/accounts/views.py
+   • backend/apiscanner/views.py
+   • backend/apiscanner/zap_launcher.py
+   • backend/celerybeat-schedule
+   • backend/promote_to_master.py
+   • debug_network_scanner.py
+   • docker-compose.yml
+   • frontend/src/App.js
+   • frontend/src/components/Header.tsx
+   • frontend/src/context/AuthContextNew.tsx
+   • frontend/src/features/admin/UserManagement.tsx
+   • frontend/src/layout/Navbar.jsx
+   • frontend/src/services/api.ts
+   • progress.md
+   • testfile.txt
+
+- [2025-12-24 13:47:43] Committing changes:
+   • .gitignore
+   • README.md
+   • backend/accounts/migrations/0002_userprofile.py
+   • backend/accounts/migrations/0003_userprofile_is_master_admin.py
+   • backend/accounts/models.py
+   • backend/accounts/serializers.py
+   • backend/accounts/signals.py
+   • backend/accounts/urls.py
+   • backend/accounts/views.py
+   • backend/apiscanner/views.py
+   • backend/apiscanner/zap_launcher.py
+   • backend/celerybeat-schedule
+   • backend/promote_to_master.py
+   • debug_network_scanner.py
+   • docker-compose.yml
+   • frontend/src/App.js
+   • frontend/src/components/Header.tsx
+   • frontend/src/context/AuthContextNew.tsx
+   • frontend/src/features/admin/UserManagement.tsx
+   • frontend/src/layout/Navbar.jsx
+   • frontend/src/services/api.ts
+   • progress.md
+   • testfile.txt
+

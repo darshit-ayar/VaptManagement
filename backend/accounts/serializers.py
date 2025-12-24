@@ -28,9 +28,22 @@ class RegisterSerializer(serializers.ModelSerializer):
         return user
 
 class UserSerializer(serializers.ModelSerializer):
+    created_by_username = serializers.CharField(source='userprofile.created_by.username', read_only=True)
+    is_master_admin = serializers.BooleanField(source='userprofile.is_master_admin', read_only=True)
+
     class Meta:
         model = User
-        fields = ['id', 'username', 'email']
+        fields = ['id', 'username', 'email', 'is_superuser', 'created_by_username', 'is_master_admin']
+        extra_kwargs = {'password': {'write_only': True}}
+
+    def update(self, instance, validated_data):
+        password = validated_data.pop('password', None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        if password:
+            instance.set_password(password)
+        instance.save()
+        return instance
 
 class UserSessionLogSerializer(serializers.ModelSerializer):
     class Meta:

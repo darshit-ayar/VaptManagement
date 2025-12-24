@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+import requests
 from django.utils import timezone
 from django.http import FileResponse
 from rest_framework.decorators import api_view
@@ -67,14 +68,101 @@ def _run_scan_thread(scan_id: int, target: str):
 
     try:
         # Ensure ZAP is available (start it if necessary)
-        zap_launcher.start_zap(wait=True)
+        if not zap_launcher.start_zap(wait=True):
+             raise Exception("ZAP failed to respond")
+        
         zap = zap_launcher.get_zap_client()
-
-        # 1) Open target (best-effort)
+        if not zap:
+             raise Exception("Failed to get ZAP client")
+        
+        # 1) Try OpenAPI Import (Best for Swagger/OpenAPI definitions)
+        openapi_imported = False
+        # 1) Try OpenAPI Import (Best for Swagger/OpenAPI definitions)
+        openapi_imported = False
         try:
-            zap.urlopen(target)
+            # Check if openapi addon is available and try to import the URL
+            # The 'openapi' component might raise error if add-on not installed or logic fails
+            if hasattr(zap, 'openapi'):
+                print(f"DEBUG: Attempting OpenAPI import for {target}")
+                
+                # ROBUST STRATEGY: Manual Download -> Shared Volume -> Import File
+                # This avoids ZAP's 'import_url' hanging on network/SSL issues.
+                try:
+                    # 1. Download file using Python (reliable)
+                    headers = {'User-Agent': 'Mozilla/5.0'}
+                    # We accept JSON or YAML, requests handles content detection usually
+                    resp = requests.get(target, headers=headers, verify=False, timeout=30)
+                    resp.raise_for_status()
+                    
+                    # 2. Save to shared volume
+                    # /app/zap_transfer is mounted to host ./zap_transfer
+                    # ZAP sees it at /zap/transfer
+                    filename = f"scan_{scan_id}_def"
+                    # Simple extension check or default to json
+                    if target.endswith(".yaml") or target.endswith(".yml"):
+                        filename += ".yaml"
+                    else:
+                        filename += ".json" # Default to json
+
+                    host_shared_path = "/app/zap_transfer"
+                    zap_shared_path = "/zap/transfer"
+                    
+                    # Ensure dir exists (it should via docker volume)
+                    if not os.path.exists(host_shared_path):
+                        os.makedirs(host_shared_path, exist_ok=True)
+                        
+                    local_file_path = os.path.join(host_shared_path, filename)
+                    with open(local_file_path, "wb") as f:
+                        f.write(resp.content)
+                        
+                    # 3. Tell ZAP to import the file from ITS perspective
+                    zap_target_path = os.path.join(zap_shared_path, filename)
+
+                    # Use timeout thread just in case ZAP hangs on file parsing too
+                    def _do_import_file():
+                        try:
+                            zap.openapi.import_file(zap_target_path)
+                            return True
+                        except Exception:
+                            return False
+
+                    t_imp = threading.Thread(target=_do_import_file)
+                    t_imp.start()
+                    t_imp.join(timeout=60) # 60s timeout
+                    
+                    if t_imp.is_alive():
+                         # Check if it actually worked in the background?
+                         try:
+                             # If sites > 0, it probably imported something
+                             if len(zap.core.sites) > 0:
+                                 openapi_imported = True
+                                 _update_progress(scan, "openapi_import", "success")
+                             else:
+                                 _update_progress(scan, "openapi_import", "skipped_timeout")
+                         except:
+                             _update_progress(scan, "openapi_import", "skipped_timeout")
+                    else:
+                         openapi_imported = True
+                         _update_progress(scan, "openapi_import", "success")
+                         
+                except Exception as e:
+                     # Log only significant errors to dashboard
+                     _update_progress(scan, "openapi_import", "failed")
+
+            else:
+                 pass # No openapi addon
+
         except Exception:
-            # ignore; not fatal
+             pass # General fail safety
+
+        # 2) Prime the target (Essential for single endpoints like .json)
+        # zap.urlopen is passive. We use send_priming_request to force traffic through the proxy.
+        try:
+            # Verify=False is CRITICAL here because we are proxying through ZAP, 
+            # which re-encrypts traffic with its own self-signed CA.
+            zap_launcher.send_priming_request("GET", target, verify_ssl=False)
+        except Exception:
+            # ignore; network error will be caught by spider/ascan if persistent
             pass
         _update_progress(scan, "open_url", "done")
 
@@ -98,8 +186,14 @@ def _run_scan_thread(scan_id: int, target: str):
 
                 try:
                     status = int(zap.spider.status(spider_id))
-                except Exception:
-                    status = 0
+                except Exception as e:
+                    # If ZAP returns error (e.g. scan ID not found because it finished/cancelled), 
+                    # assume finished if we had a valid ID before.
+                    if "DOES_NOT_EXIST" in str(e):
+                        status = 100
+                    else:
+                        status = 0
+                
                 _update_progress(scan, "spider", f"{status}%")
                 if status >= 100:
                     break
@@ -129,9 +223,34 @@ def _run_scan_thread(scan_id: int, target: str):
 
                 try:
                     status = int(zap.ascan.status(ascan_id))
+                except Exception as e:
+                    if "DOES_NOT_EXIST" in str(e):
+                         status = 100
+                    else:
+                         status = 0
+                
+                # Try to get the currently running active scan rule for better UX
+                rule_info = ""
+                try:
+                    # scan_progress returns: [ { "Host": "...", "Plugin": [ { "status": "RUNNING", "label": "..." } ] } ] 
+                    # OR distinct structure depending on ZAP version. safely inspect.
+                    # We will try a simpler approach if possible, but traversing the JSON is standard.
+                    raw_prog = zap.ascan.scan_progress(ascan_id)
+                    # It typically returns a list of hosts.
+                    if isinstance(raw_prog, list) and len(raw_prog) > 0:
+                        plugins = raw_prog[0].get("Plugin", [])
+                        for p in plugins:
+                            if p.get("status") == "RUNNING":
+                                rule_info = f" - {p.get('label')}"
+                                break
+                    # Sometimes it returns a direct dict
+                    elif isinstance(raw_prog, dict):
+                         # Try finding plugins in values
+                         pass 
                 except Exception:
-                        status = 0
-                _update_progress(scan, "active_scan", f"{status}%")
+                    pass
+
+                _update_progress(scan, "active_scan", f"{status}%{rule_info}")
                 if status >= 100:
                     break
                 time.sleep(2)
@@ -141,14 +260,34 @@ def _run_scan_thread(scan_id: int, target: str):
         _update_progress(scan, "active_scan", "done")
 
         # 4) Gather alerts
+        # Wrap in timeout to prevent hanging at 100%
         alerts = []
         try:
-            alerts = zap.core.alerts(baseurl=target)
-        except Exception:
-            try:
-                alerts = zap.core.alerts()
-            except Exception:
+            # Helper to run alerts with timeout
+            result_container = {"alerts": []}
+            def _get_alerts():
+                try:
+                    # Try specific URL first
+                    result_container["alerts"] = zap.core.alerts(baseurl=target)
+                except Exception:
+                    # Fallback to all alerts
+                    try:
+                        result_container["alerts"] = zap.core.alerts()
+                    except Exception:
+                        result_container["alerts"] = []
+
+            t_alerts = threading.Thread(target=_get_alerts)
+            t_alerts.start()
+            t_alerts.join(timeout=30)
+            
+            if t_alerts.is_alive():
+                # Timed out
                 alerts = []
+            else:
+                alerts = result_container["alerts"]
+
+        except Exception:
+            alerts = []
 
         results = []
         seen = set()
@@ -205,6 +344,9 @@ def _run_scan_thread(scan_id: int, target: str):
         scan.save(update_fields=["results", "status", "finished_at"])
 
     except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        print(f"DEBUG: SCAN THREAD CRASHED: {exc}")
         scan.status = "error"
         scan.error = str(exc)
         scan.finished_at = timezone.now()

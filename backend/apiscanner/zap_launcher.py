@@ -85,11 +85,12 @@ def send_priming_request(method: str, url: str, headers=None, body=None, verify_
             data=body,
             proxies=proxies,
             verify=verify_ssl,
-            timeout=15,
+            timeout=60,
+            stream=True,  # Don't download body, avoids IncompleteRead/Chunked errors on large responses
         )
         logger.info("Priming request %s %s → %s", method, url, resp.status_code)
         return resp.status_code
 
     except Exception as exc:
-        logger.exception("Priming request failed: %s", exc)
+        logger.warning("Priming request failed (non-critical): %s", exc)
         return None

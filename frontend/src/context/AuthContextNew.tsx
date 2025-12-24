@@ -8,6 +8,7 @@ export interface User {
   username: string;
   email: string;
   loginTime: Date;
+  is_superuser?: boolean;
 }
 
 interface AuthContextType {
@@ -49,6 +50,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
         try {
           const res = await getCurrentUser(storedToken);
           const userData = res.data;
+          console.log("DEBUG: Auth Init userData:", userData); // Debugging line
 
           // Use stored login time if available, otherwise set new
           const loginTime = storedLoginTime ? new Date(storedLoginTime) : new Date();
@@ -58,6 +60,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             username: userData.username || 'User',
             email: userData.email || '',
             loginTime: loginTime,
+            is_superuser: userData.is_superuser,
           });
         } catch (error) {
           console.error("Failed to restore session", error);
@@ -120,7 +123,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
 
       try {
         const userRes = await getCurrentUser(access);
-        userObj = { ...userObj, ...userRes.data, loginTime: loginTime };
+        userObj = { ...userObj, ...userRes.data, loginTime: loginTime, is_superuser: userRes.data.is_superuser };
       } catch (e) {
         console.warn("Could not fetch user details after login", e);
       }

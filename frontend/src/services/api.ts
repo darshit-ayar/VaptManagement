@@ -87,6 +87,36 @@ export const api = {
     return { success: true };
   },
 
+  createUser: async (userData: any) => {
+    return authFetch('/api/accounts/users/', {
+      method: 'POST',
+      body: JSON.stringify(userData),
+    });
+  },
+
+  getUsers: async (): Promise<any[]> => {
+    const res = await authFetch('/api/accounts/users/');
+    return res.results || res;
+  },
+
+  deleteUser: async (id: number) => {
+    return authFetch(`/api/accounts/users/${id}/`, {
+      method: 'DELETE',
+    });
+  },
+
+  updateUser: async (id: number, data: any) => {
+    return authFetch(`/api/accounts/users/${id}/`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  },
+
+  getUserSessionHistory: async (userId: number): Promise<any[]> => {
+    const res = await authFetch(`/api/accounts/users/${userId}/history/`);
+    return res.results || res;
+  },
+
   // Scanner History (Last 5 scans per type)
   getScanHistory: async (type: ScanType): Promise<ScanHistoryItem[]> => {
     return authFetch(`/api/security/dashboard/history/${type}/`);

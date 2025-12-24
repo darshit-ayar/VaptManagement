@@ -9,7 +9,9 @@ services:
       - ./backend/media:/app/media
       - static_volume:/app/staticfiles
       - ./backend/db.sqlite3:/app/db.sqlite3
+      - ./backend/db.sqlite3:/app/db.sqlite3
       - ./zap_reports:/app/zap_reports
+      - ./zap_transfer:/app/zap_transfer # Shared volume for file transfer
     env_file:
       - .env
     environment:
@@ -46,6 +48,7 @@ services:
       - "8095:8095"
     volumes:
       - ./zap_persist:/zap/wrk
+      - ./zap_transfer:/zap/transfer # Shared volume for file transfer (mapped from same host dir)
     environment:
       - ZAP_JAVA_OPTS=-Xmx4g
     mem_limit: 4g

@@ -106,3 +106,4 @@ apikeys/
 # =========================
 *.bak
 *.tmp
+celerybeat-schedule

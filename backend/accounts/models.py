@@ -12,3 +12,11 @@ class UserSessionLog(models.Model):
 
     def __str__(self):
         return f"{self.user.username} - {self.login_time}"
+
+class UserProfile(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='userprofile')
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_users')
+    is_master_admin = models.BooleanField(default=False)
+
+    def __str__(self):
+        return f"Profile for {self.user.username}"

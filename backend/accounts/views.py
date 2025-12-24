@@ -24,6 +24,11 @@ class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = RegisterSerializer
 
+class CreateUserView(generics.CreateAPIView):
+    queryset = User.objects.all()
+    serializer_class = RegisterSerializer
+    permission_classes = [permissions.IsAuthenticated, permissions.IsAdminUser]
+
 class UserViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = User.objects.all()
     serializer_class = UserSerializer
@@ -32,6 +37,75 @@ class UserViewSet(viewsets.ReadOnlyModelViewSet):
     @action(detail=False, methods=['get'])
     def me(self, request):
         serializer = self.get_serializer(request.user)
+        return Response(serializer.data)
+
+class UserManagementViewSet(viewsets.ModelViewSet):
+    """
+    Admin-only viewset to manage users: list, create, update, delete.
+    Also provides session history for specific users.
+    """
+    permission_classes = [permissions.IsAdminUser]
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return RegisterSerializer
+        return UserSerializer
+
+    def perform_create(self, serializer):
+        user = serializer.save()
+        
+        # Handle Superuser creation (Only Master Admin can do this)
+        from rest_framework.exceptions import PermissionDenied
+
+        # Handle Superuser creation (Only Master Admin can do this)
+        # Check if is_superuser was requested
+        is_superuser_req = self.request.data.get('is_superuser')
+        # Handle boolean or string 'true'
+        if is_superuser_req and str(is_superuser_req).lower() == 'true':
+            # Check permissions
+            is_master = False
+            if hasattr(self.request.user, 'userprofile') and self.request.user.userprofile.is_master_admin:
+                is_master = True
+            
+            if is_master:
+                user.is_superuser = True
+                user.is_staff = True
+                user.save()
+            else:
+                # STRICT VALIDATION: If not Master Admin, trying to create superuser is FORBIDDEN
+                # Delete the partially created user to avoid orphaned records or invalid state
+                user.delete() 
+                raise PermissionDenied("Permission Denied: Only Master Admins can create superusers.")
+        
+        # Explicitly set created_by
+        # Ensure profile exists (signal should create it, but good to be safe)
+        if hasattr(user, 'userprofile'):
+            user.userprofile.created_by = self.request.user
+            user.userprofile.save()
+
+    def get_queryset(self):
+        # Strict visibility logic with Master Admin Exception:
+        
+        # 0. If Master Admin -> See ALL (User.objects.all())
+        # 1. See Self
+        # 2. See Users created by Self
+        
+        if hasattr(self.request.user, 'userprofile') and self.request.user.userprofile.is_master_admin:
+            return User.objects.all()
+
+        from django.db.models import Q
+        return User.objects.filter(
+            Q(pk=self.request.user.pk) | 
+            Q(userprofile__created_by=self.request.user)
+        ).distinct()
+
+    @action(detail=True, methods=['get'])
+    def history(self, request, pk=None):
+        user = self.get_object()
+        # Fetch session logs for this user
+        logs = UserSessionLog.objects.filter(user=user).order_by('-login_time')
+        # We can reuse UserSessionLogSerializer
+        serializer = UserSessionLogSerializer(logs, many=True)
         return Response(serializer.data)
 
 class SessionHistoryViewSet(viewsets.ReadOnlyModelViewSet):

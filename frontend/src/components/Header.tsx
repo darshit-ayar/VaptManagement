@@ -2,7 +2,7 @@ import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContextNew';
 import { Button } from '@/components/ui/button';
-import { LogOut, Home, Globe, Network, Server, Lock, FileSearch } from 'lucide-react';
+import { LogOut, Home, Globe, Network, Server, Lock, FileSearch, UserPlus } from 'lucide-react';
 import HomeIcon from '@/assets/HomeIcon.png';
 
 const NAV_ITEMS = [
@@ -46,6 +46,19 @@ export const Header: React.FC = () => {
                 </Link>
               );
             })}
+
+            {user?.is_superuser && (
+              <Link
+                to="/user-management"
+                className={`px-4 py-2 text-sm font-medium rounded-lg transition-colors ${location.pathname === '/user-management'
+                  ? 'text-foreground bg-secondary'
+                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  }`}
+              >
+                User Management
+                <UserPlus className="ml-2 w-4 h-4 inline" />
+              </Link>
+            )}
           </nav>
 
           {/* User Menu */}
