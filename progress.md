@@ -1383,6 +1383,7 @@ VaptManagement/
    • frontend/src/services/api.ts
    • testfile.txt
 
+<<<<<<< HEAD
 - [2025-12-24 13:47:37] Committing changes:
    • .gitignore
    • README.md
@@ -1432,4 +1433,16 @@ VaptManagement/
    • frontend/src/services/api.ts
    • progress.md
    • testfile.txt
+=======
+- [2025-12-24 13:39:14] Committing changes:
+   • backend/celerybeat-schedule
+   • frontend/src/context/AuthContextNew.tsx
+   • frontend/src/features/admin/UserManagement.tsx
+>>>>>>> 1ca89d9 (Fix API Scanner timeouts, Enforce Strict Master Admin Role, Cleanup unused files)
+
+- [2025-12-24 13:52:09] Committing changes:
+   • backend/celerybeat-schedule
+   • frontend/src/context/AuthContextNew.tsx
+   • frontend/src/features/admin/UserManagement.tsx
+   • progress.md
 

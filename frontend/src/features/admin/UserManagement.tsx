@@ -42,13 +42,16 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 
+import { useAuth } from '@/context/AuthContextNew';
+
 const UserManagement = () => {
     const { toast } = useToast();
+    const { user } = useAuth(); // Get current user
     const [users, setUsers] = useState<any[]>([]);
     const [loadingUsers, setLoadingUsers] = useState(true);
 
-    // Master Admin Detection
-    const [isMasterAdmin, setIsMasterAdmin] = useState(false);
+    // Master Admin Detection (Strict from Auth Context)
+    const isMasterAdmin = !!user?.is_master_admin;
     const [groupedUsers, setGroupedUsers] = useState<{ [key: string]: any[] }>({});
 
     // Create Form State
@@ -89,18 +92,8 @@ const UserManagement = () => {
             const data = await api.getUsers();
             setUsers(data);
 
-            // Detection Logic
-            let masterAdminFound = false;
-            // Check if we can see users from multiple creators
-            const creators = new Set(data.map((u: any) => u.created_by_username));
-            if (creators.size > 1) {
-                masterAdminFound = true;
-            }
-            // Check if any visible user has is_master_admin flag (implies we are master or viewing master context)
-            if (data.some((u: any) => u.is_master_admin)) {
-                masterAdminFound = true;
-            }
-            setIsMasterAdmin(masterAdminFound);
+            // Detection Logic Removed - relying on AuthContext
+            // (Old heuristic logic deleted)
 
             // Grouping Logic
             const groups: { [key: string]: any[] } = {};

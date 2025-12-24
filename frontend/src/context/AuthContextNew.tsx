@@ -9,6 +9,7 @@ export interface User {
   email: string;
   loginTime: Date;
   is_superuser?: boolean;
+  is_master_admin?: boolean; // Added field
 }
 
 interface AuthContextType {
@@ -61,6 +62,7 @@ export const AuthProvider: React.FC<AuthProviderProps> = ({ children }) => {
             email: userData.email || '',
             loginTime: loginTime,
             is_superuser: userData.is_superuser,
+            is_master_admin: userData.is_master_admin, // Capture this from API
           });
         } catch (error) {
           console.error("Failed to restore session", error);
