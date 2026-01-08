@@ -1449,3 +1449,6 @@ VaptManagement/
 - [2025-12-24 13:41:18] Committing changes:
    • backend/celerybeat-schedule
 
+- [2026-01-08 12:34:42] Committing changes:
+   • README.md
+
