@@ -126,5 +126,5 @@ VAPT Management Console is a comprehensive security tool designed to orchestrate
 
 ## 📄 License
 
-Copyright © 2024. All Rights Reserved.
+Copyright © 2026. All Rights Reserved.
 This software is proprietary and confidential. Unauthorized copying, distribution, or use is strictly prohibited.
