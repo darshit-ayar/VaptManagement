@@ -120,8 +120,8 @@ VAPT Management Console is a comprehensive security tool designed to orchestrate
 
 <div align="center">
   <!-- Replace these with actual screenshots of your application -->
-  <img src="https://via.placeholder.com/800x450?text=Dashboard+Overview" alt="Dashboard" style="border-radius: 10px; margin-bottom: 20px;">
-  <img src="https://via.placeholder.com/800x450?text=Scan+Results+Analysis" alt="Scan Results" style="border-radius: 10px;">
+  <img src="frontend/src/assets/dashboard_screenshot.png" alt="Dashboard" style="border-radius: 10px; margin-bottom: 20px;">
+  <img src="frontend/src/assets/HomeIcon.png" alt="Scan Results" style="border-radius: 10px;">
 </div>
 
 ## 📄 License

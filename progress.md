@@ -1452,3 +1452,7 @@ VaptManagement/
 - [2026-01-08 12:34:42] Committing changes:
    • README.md
 
+- [2026-01-08 12:47:49] Committing changes:
+   • README.md
+   • frontend/src/assets/dashboard_screenshot.png
+
